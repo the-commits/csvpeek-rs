@@ -1,4 +1,4 @@
-use assert_cmd::Command; 
+use assert_cmd::Command;
 use predicates::prelude::*;
 use std::error::Error;
 use std::fs::File;
@@ -21,16 +21,16 @@ fn test_list_basic_csv() -> Result<(), Box<dyn Error>> {
     cmd.current_dir(temp_dir.path());
     cmd.args(["-f", "test_data.csv", "--list"]);
 
-    cmd.assert()
-        .success()
-        .stdout(
-            predicate::str::contains("Reading CSV file: test_data.csv")
-                .and(predicate::str::contains("List from file 'test_data.csv' (displaying column(s): Name)"))
-                .and(predicate::str::contains("Number of entries: 3"))
-                .and(predicate::str::contains("1. Alpha"))
-                .and(predicate::str::contains("2. Beta"))
-                .and(predicate::str::contains("3. Gamma")),
-        );
+    cmd.assert().success().stdout(
+        predicate::str::contains("Reading CSV file: test_data.csv")
+            .and(predicate::str::contains(
+                "List from file 'test_data.csv' (displaying column(s): Name)",
+            ))
+            .and(predicate::str::contains("Number of entries: 3"))
+            .and(predicate::str::contains("1. Alpha"))
+            .and(predicate::str::contains("2. Beta"))
+            .and(predicate::str::contains("3. Gamma")),
+    );
     Ok(())
 }
 
@@ -48,10 +48,13 @@ fn test_single_filter_and_multiple_display_columns() -> Result<(), Box<dyn Error
     let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd.current_dir(temp_dir.path());
     cmd.args([
-        "-f", "songs.csv",
+        "-f",
+        "songs.csv",
         "--list",
-        "--filter", "Artist=The Beatles",
-        "--columns", "Låt,År",
+        "--filter",
+        "Artist=The Beatles",
+        "--columns",
+        "Låt,År",
     ]);
 
     cmd.assert()
@@ -82,9 +85,12 @@ fn test_directory_input_merges_and_skips() -> Result<(), Box<dyn Error>> {
     let file_songs1_path = dir_path_obj.join("songs_part1.csv");
     let mut file_songs1 = File::create(file_songs1_path)?;
     writeln!(file_songs1, "Låt,Artist,Album,År")?;
-    writeln!(file_songs1, "Bohemian Rhapsody,Queen,A Night at the Opera,1975")?;
+    writeln!(
+        file_songs1,
+        "Bohemian Rhapsody,Queen,A Night at the Opera,1975"
+    )?;
     file_songs1.flush()?;
-    
+
     let file_songs2_path = dir_path_obj.join("songs_part2.csv");
     let mut file_songs2 = File::create(file_songs2_path)?;
     writeln!(file_songs2, "Låt,Artist,Album,År")?;
@@ -107,26 +113,26 @@ fn test_directory_input_merges_and_skips() -> Result<(), Box<dyn Error>> {
                 .and(predicate::str::contains("1. Moby Dick\tAdventure"))
                 .and(predicate::str::contains("Bohemian Rhapsody").not())
         )
-        .stderr( 
+        .stderr(
             predicate::str::contains("Warning: Headers in file './songs_part1.csv' do not match main headers. Skipping records from this file.")
                 .and(predicate::str::contains("Warning: Headers in file './songs_part2.csv' do not match main headers. Skipping records from this file."))
-                
+
         );
-    
+
     let mut cmd_filter_artist = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd_filter_artist.current_dir(dir_path_obj);
     cmd_filter_artist.args(["-d", ".", "--list", "--filter", "Artist=The Beatles"]);
-    
+
     cmd_filter_artist.assert()
-        .code(1) 
+        .code(1)
         .stdout(
             predicate::str::contains("Attempting to determine main headers from: ./books_data.csv")
-                .and(predicate::str::contains("Processing file for data: ./books_data.csv")) 
-                .and(predicate::str::contains("Processing file for data: ./songs_part1.csv")) 
-                .and(predicate::str::contains("Processing file for data: ./songs_part2.csv")) 
+                .and(predicate::str::contains("Processing file for data: ./books_data.csv"))
+                .and(predicate::str::contains("Processing file for data: ./songs_part1.csv"))
+                .and(predicate::str::contains("Processing file for data: ./songs_part2.csv"))
                 .and(predicate::str::contains("List from directory").not())
         )
-        .stderr( 
+        .stderr(
             predicate::str::contains("Warning: Headers in file './songs_part1.csv' do not match main headers. Skipping records from this file.")
                 .and(predicate::str::contains("Warning: Headers in file './songs_part2.csv' do not match main headers. Skipping records from this file."))
                 .and(predicate::str::contains("Error: Filter column 'Artist' not found in CSV file headers: [\"Titel\", \"Författare\", \"Genre\"]"))
@@ -134,8 +140,16 @@ fn test_directory_input_merges_and_skips() -> Result<(), Box<dyn Error>> {
 
     let mut cmd_filter_author = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd_filter_author.current_dir(dir_path_obj);
-    cmd_filter_author.args(["-d", ".", "--list", "--filter", "Författare=Herman Melville", "--columns", "Titel"]);
-    
+    cmd_filter_author.args([
+        "-d",
+        ".",
+        "--list",
+        "--filter",
+        "Författare=Herman Melville",
+        "--columns",
+        "Titel",
+    ]);
+
     cmd_filter_author.assert()
         .success()
         .stdout(
@@ -147,7 +161,7 @@ fn test_directory_input_merges_and_skips() -> Result<(), Box<dyn Error>> {
                 .and(predicate::str::contains("Number of entries: 1"))
                 .and(predicate::str::contains("1. Moby Dick"))
         )
-        .stderr( 
+        .stderr(
              predicate::str::contains("Warning: Headers in file './songs_part1.csv' do not match main headers. Skipping records from this file.")
                 .and(predicate::str::contains("Warning: Headers in file './songs_part2.csv' do not match main headers. Skipping records from this file."))
                 .and(predicate::str::contains("Error: Filter column").not())
@@ -171,11 +185,15 @@ fn test_list_multiple_filters() -> Result<(), Box<dyn Error>> {
     let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd.current_dir(temp_dir.path());
     cmd.args([
-        "-f", "multi_filter_data.csv",
+        "-f",
+        "multi_filter_data.csv",
         "--list",
-        "--filter", "Kontinent=Europa",
-        "--filter", "Språk=Engelska",
-        "--columns", "Stad,Land",
+        "--filter",
+        "Kontinent=Europa",
+        "--filter",
+        "Språk=Engelska",
+        "--columns",
+        "Stad,Land",
     ]);
 
     cmd.assert()
@@ -204,10 +222,13 @@ fn test_list_multiple_filters_no_match() -> Result<(), Box<dyn Error>> {
     let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd.current_dir(temp_dir.path());
     cmd.args([
-        "-f", "multi_filter_data.csv",
+        "-f",
+        "multi_filter_data.csv",
         "--list",
-        "--filter", "Kontinent=Europa",
-        "--filter", "Språk=Japanska", 
+        "--filter",
+        "Kontinent=Europa",
+        "--filter",
+        "Språk=Japanska",
     ]);
 
     cmd.assert()
@@ -216,7 +237,7 @@ fn test_list_multiple_filters_no_match() -> Result<(), Box<dyn Error>> {
             predicate::str::contains("Reading CSV file: multi_filter_data.csv")
                 .and(predicate::str::contains("No entries matched your filter."))
                 .and(predicate::str::contains("List from file").not())
-                .and(predicate::str::contains("Number of entries:").not())
+                .and(predicate::str::contains("Number of entries:").not()),
         )
         .stderr(predicate::str::is_empty());
     Ok(())
@@ -234,10 +255,13 @@ fn test_list_multiple_filters_invalid_column() -> Result<(), Box<dyn Error>> {
     let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd.current_dir(temp_dir.path());
     cmd.args([
-        "-f", "data.csv",
+        "-f",
+        "data.csv",
         "--list",
-        "--filter", "Header1=val1",
-        "--filter", "NonExistent=foo",
+        "--filter",
+        "Header1=val1",
+        "--filter",
+        "NonExistent=foo",
     ]);
 
     cmd.assert()
@@ -264,9 +288,11 @@ fn test_list_multiple_columns_with_raw_output() -> Result<(), Box<dyn Error>> {
     let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd.current_dir(temp_dir.path());
     cmd.args([
-        "-f", "data.csv",
+        "-f",
+        "data.csv",
         "--list",
-        "--columns", "Produkt,Pris",
+        "--columns",
+        "Produkt,Pris",
         "--raw",
     ]);
 
@@ -293,10 +319,13 @@ fn test_filter_with_raw_output() -> Result<(), Box<dyn Error>> {
     let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd.current_dir(temp_dir.path());
     cmd.args([
-        "-f", "data.csv",
+        "-f",
+        "data.csv",
         "--list",
-        "--filter", "Kategori=Frukt",
-        "--columns", "Produkt",
+        "--filter",
+        "Kategori=Frukt",
+        "--columns",
+        "Produkt",
         "--raw",
     ]);
 
@@ -314,20 +343,15 @@ fn test_stdin_input_with_list_and_columns_raw() -> Result<(), Box<dyn Error>> {
     let csv_data = "HeaderA,HeaderB,HeaderC\nval1A,val1B,val1C\nval2A,val2B,val2C\n";
 
     let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
-    cmd.args([
-        "-f", "-", 
-        "--list",
-        "--columns", "HeaderC,HeaderA",
-        "--raw",
-    ]);
-    cmd.write_stdin(csv_data).unwrap(); 
+    cmd.args(["-f", "-", "--list", "--columns", "HeaderC,HeaderA", "--raw"]);
+    cmd.write_stdin(csv_data).unwrap();
 
     let expected_output = "val1C\tval1A\nval2C\tval2A\n";
-    
+
     cmd.assert()
         .success()
         .stdout(expected_output)
-        .stderr(predicate::str::contains("Reading CSV data from stdin").not()); 
+        .stderr(predicate::str::contains("Reading CSV data from stdin").not());
     Ok(())
 }
 
@@ -338,14 +362,16 @@ fn test_no_input_args_with_empty_pipe_stdin() -> Result<(), Box<dyn Error>> {
     cmd.current_dir(temp_dir.path());
 
     cmd.assert()
-        .failure() 
+        .failure()
         .stdout(
-            predicate::str::contains("No input file specified, reading CSV data from piped stdin...")
-                .and(predicate::str::contains("Usage: csvpeek-rs").not()) 
+            predicate::str::contains(
+                "No input file specified, reading CSV data from piped stdin...",
+            )
+            .and(predicate::str::contains("Usage: csvpeek-rs").not()),
         )
         .stderr(
             predicate::str::contains("CSV data is missing headers or is empty.")
-                .and(predicate::str::contains("Error: No input source specified.").not())
+                .and(predicate::str::contains("Error: No input source specified.").not()),
         );
     Ok(())
 }
@@ -367,7 +393,10 @@ fn test_help_flag() -> Result<(), Box<dyn Error>> {
     cmd.arg("--help");
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("Usage: csvpeek-rs [OPTIONS]").and(predicate::str::contains("Options:")))
+        .stdout(
+            predicate::str::contains("Usage: csvpeek-rs [OPTIONS]")
+                .and(predicate::str::contains("Options:")),
+        )
         .stderr(predicate::str::is_empty());
     Ok(())
 }
@@ -378,14 +407,16 @@ fn test_random_pick_multiple_columns_raw() -> Result<(), Box<dyn Error>> {
     let csv_file_path = temp_dir.path().join("single_row_data.csv");
     let mut file = File::create(&csv_file_path)?;
     writeln!(file, "Col1,Col2,Col3")?;
-    writeln!(file, "A1,B1,C1")?; 
+    writeln!(file, "A1,B1,C1")?;
     file.flush()?;
 
     let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd.current_dir(temp_dir.path());
     cmd.args([
-        "-f", "single_row_data.csv",
-        "--columns", "Col3,Col1",
+        "-f",
+        "single_row_data.csv",
+        "--columns",
+        "Col3,Col1",
         "--raw",
     ]);
 
