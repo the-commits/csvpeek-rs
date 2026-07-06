@@ -1,14 +1,12 @@
-use std::error::Error;
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
+use anyhow::Result;
+
 use crate::domain::data::Dataset;
 
-pub fn parse_csv_from_reader<R: Read>(
-    reader_source: R,
-    load_records: bool,
-) -> Result<Dataset, Box<dyn Error>> {
+pub fn parse_csv_from_reader<R: Read>(reader_source: R, load_records: bool) -> Result<Dataset> {
     let mut reader = csv::Reader::from_reader(reader_source);
     let headers = reader
         .headers()?
@@ -16,7 +14,7 @@ pub fn parse_csv_from_reader<R: Read>(
         .map(String::from)
         .collect::<Vec<String>>();
     if headers.is_empty() {
-        return Err("CSV data is missing headers or is empty.".into());
+        return Err(anyhow::anyhow!("CSV data is missing headers or is empty."));
     }
 
     if !load_records {
@@ -31,15 +29,12 @@ pub fn parse_csv_from_reader<R: Read>(
     Ok(Dataset::new(headers, records_data))
 }
 
-pub fn load_data_from_csv(
-    filepath: &PathBuf,
-    load_records: bool,
-) -> Result<Dataset, Box<dyn Error>> {
+pub fn load_data_from_csv(filepath: &PathBuf, load_records: bool) -> Result<Dataset> {
     let file = fs::File::open(filepath)?;
     parse_csv_from_reader(file, load_records)
 }
 
-pub fn load_data_from_stdin(load_records: bool) -> Result<Dataset, Box<dyn Error>> {
+pub fn load_data_from_stdin(load_records: bool) -> Result<Dataset> {
     let stdin = io::stdin();
     parse_csv_from_reader(stdin.lock(), load_records)
 }
@@ -49,16 +44,19 @@ pub fn load_data_from_directory(
     be_quiet: bool,
     load_records: bool,
     specified_main_header_filename: &Option<String>,
-) -> Result<Dataset, Box<dyn Error>> {
+) -> Result<Dataset> {
     let mut csv_file_paths: Vec<PathBuf> = fs::read_dir(dir_path)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().map_or(false, |ext| ext == "csv"))
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "csv"))
         .collect();
     csv_file_paths.sort();
 
     if csv_file_paths.is_empty() {
-        return Err(format!("No CSV files found in directory '{}'.", dir_path.display()).into());
+        return Err(anyhow::anyhow!(
+            "No CSV files found in directory '{}'.",
+            dir_path.display()
+        ));
     }
 
     let mut main_headers_option: Option<Vec<String>> = None;
@@ -66,12 +64,11 @@ pub fn load_data_from_directory(
     if let Some(filename_str) = specified_main_header_filename {
         let main_header_path = dir_path.join(filename_str);
         if !csv_file_paths.iter().any(|p| p == &main_header_path) {
-            return Err(format!(
+            return Err(anyhow::anyhow!(
                 "Specified main header file '{}' not found or is not a .csv file in directory '{}'.",
                 filename_str,
                 dir_path.display()
-            )
-            .into());
+            ));
         }
         if !be_quiet {
             println!(
@@ -82,21 +79,19 @@ pub fn load_data_from_directory(
         match load_data_from_csv(&main_header_path, false) {
             Ok(dataset) => {
                 if dataset.headers.is_empty() {
-                    return Err(format!(
+                    return Err(anyhow::anyhow!(
                         "Specified main header file '{}' is empty or has no headers.",
                         main_header_path.display()
-                    )
-                    .into());
+                    ));
                 }
                 main_headers_option = Some(dataset.headers);
             }
             Err(e) => {
-                return Err(format!(
+                return Err(anyhow::anyhow!(
                     "Failed to load headers from specified main header file '{}': {}",
                     main_header_path.display(),
                     e
-                )
-                .into());
+                ));
             }
         }
     } else {
@@ -133,7 +128,7 @@ pub fn load_data_from_directory(
     }
 
     let final_main_headers = main_headers_option.ok_or_else(|| {
-        format!(
+        anyhow::anyhow!(
             "Could not determine main headers from any suitable file in directory '{}'.",
             dir_path.display()
         )
@@ -186,13 +181,12 @@ pub fn load_data_from_directory(
         } else {
             " (for header consistency check)"
         };
-        return Err(format!(
+        return Err(anyhow::anyhow!(
             "No CSV files{} matching main headers ({:?}) found/processed in directory '{}'.",
             for_what_msg,
             final_main_headers,
             dir_path.display()
-        )
-        .into());
+        ));
     }
 
     Ok(Dataset::new(final_main_headers, combined_records))

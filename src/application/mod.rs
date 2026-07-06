@@ -1,5 +1,6 @@
-use std::error::Error;
+use anyhow::Result;
 
+use crate::domain::data::Dataset;
 use crate::domain::filter::FilterCondition;
 
 pub struct ResolvedColumns {
@@ -8,40 +9,33 @@ pub struct ResolvedColumns {
 }
 
 pub fn resolve_display_columns(
-    headers: &[String],
+    dataset: &Dataset,
     specified_columns: &Option<Vec<String>>,
-    raw: bool,
-) -> Result<ResolvedColumns, Box<dyn Error>> {
+) -> Result<ResolvedColumns> {
     let names = if let Some(ref cols) = specified_columns {
         let mut valid = Vec::new();
         for name in cols {
-            if let Some(found) = headers.iter().find(|h| h.eq_ignore_ascii_case(name)) {
-                valid.push(found.clone());
+            if let Some(index) = dataset.column_index(name) {
+                valid.push(dataset.headers[index].clone());
             } else {
-                if !raw {
-                    eprintln!(
-                        "Error: Specified display column '{}' not found in CSV headers: {:?}",
-                        name, headers
-                    );
-                }
-                std::process::exit(1);
+                anyhow::bail!(
+                    "Specified display column '{}' not found in CSV headers: {:?}",
+                    name,
+                    dataset.headers
+                );
             }
         }
         if valid.is_empty() {
-            if !raw {
-                eprintln!(
-                    "Error: No valid display columns were specified (or provided list was empty)."
-                );
-            }
-            std::process::exit(1);
+            anyhow::bail!("No valid display columns were specified (or provided list was empty).");
         }
         valid
     } else {
-        vec![headers
+        vec![dataset
+            .headers
             .first()
             .ok_or_else(|| {
-                Box::<dyn Error>::from(
-                    "No headers found in data (cannot determine default display column).",
+                anyhow::anyhow!(
+                    "No headers found in data (cannot determine default display column)."
                 )
             })?
             .clone()]
@@ -50,9 +44,8 @@ pub fn resolve_display_columns(
     let indices = names
         .iter()
         .map(|name| {
-            headers
-                .iter()
-                .position(|h| h == name)
+            dataset
+                .column_index(name)
                 .expect("Internal error: Validated display column name not found in headers.")
         })
         .collect();
@@ -66,31 +59,25 @@ pub struct ValidatedFilter<'a> {
 }
 
 pub fn validate_filters<'a>(
-    headers: &[String],
+    dataset: &Dataset,
     filters: &'a [FilterCondition],
-    raw: bool,
-) -> Vec<ValidatedFilter<'a>> {
+) -> Result<Vec<ValidatedFilter<'a>>> {
     let mut validated = Vec::new();
     for filter in filters {
-        if let Some(idx) = headers
-            .iter()
-            .position(|h| h.eq_ignore_ascii_case(&filter.column))
-        {
+        if let Some(idx) = dataset.column_index(&filter.column) {
             validated.push(ValidatedFilter {
                 column_index: idx,
                 condition: filter,
             });
         } else {
-            if !raw {
-                eprintln!(
-                    "Error: Filter column '{}' not found in CSV file headers: {:?}",
-                    filter.column, headers
-                );
-            }
-            std::process::exit(1);
+            anyhow::bail!(
+                "Filter column '{}' not found in CSV file headers: {:?}",
+                filter.column,
+                dataset.headers
+            );
         }
     }
-    validated
+    Ok(validated)
 }
 
 pub fn filter_records<'a>(

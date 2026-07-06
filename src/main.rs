@@ -3,11 +3,11 @@ mod domain;
 mod infrastructure;
 mod presentation;
 
+use anyhow::Result;
 use clap::{CommandFactory, Parser};
-use std::error::Error;
 use std::io::IsTerminal;
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<()> {
     let args = presentation::Args::parse();
 
     let should_load_records = !args.headers;
@@ -45,28 +45,33 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     };
-    let headers = dataset.headers;
-    let records = dataset.records;
-
     if args.headers {
-        if headers.is_empty() {
+        if dataset.headers.is_empty() {
             eprintln!("No headers found or could be determined from the input source.");
         } else {
-            for header_name in &headers {
+            for header_name in &dataset.headers {
                 println!("{}", header_name);
             }
         }
         return Ok(());
     }
 
-    if records.is_empty() {
+    if dataset.is_empty() {
         if !args.raw {
             println!("No data rows found.");
         }
         return Ok(());
     }
 
-    let resolved = application::resolve_display_columns(&headers, &args.columns, args.raw)?;
+    let resolved = match application::resolve_display_columns(&dataset, &args.columns) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if !args.raw {
+                eprintln!("Error: {error}");
+            }
+            std::process::exit(1);
+        }
+    };
 
     if args.list {
         let mut list_title = String::new();
@@ -80,7 +85,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
 
         let records_to_process = if let Some(filters) = &args.filter {
-            let validated = application::validate_filters(&headers, filters, args.raw);
+            let validated = match application::validate_filters(&dataset, filters) {
+                Ok(validated) => validated,
+                Err(error) => {
+                    if !args.raw {
+                        eprintln!("Error: {error}");
+                    }
+                    std::process::exit(1);
+                }
+            };
 
             if !args.raw && !validated.is_empty() {
                 list_title = format!(
@@ -90,9 +103,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
 
-            application::filter_records(&records, &validated)
+            application::filter_records(&dataset.records, &validated)
         } else {
-            records.iter().collect()
+            dataset.records.iter().collect()
         };
 
         if !args.raw {
@@ -127,13 +140,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     } else {
-        if let Some(random_record) = application::select_random_record(&records) {
+        if let Some(random_record) = application::select_random_record(&dataset.records) {
             let mut values_to_print = Vec::new();
             for &idx in &resolved.indices {
-                let value =
-                    random_record
-                        .get(idx)
-                        .unwrap_or_else(|| if !args.raw { "[N/A]" } else { "" });
+                let value = random_record
+                    .get(idx)
+                    .unwrap_or(if !args.raw { "[N/A]" } else { "" });
                 values_to_print.push(value.to_string());
             }
 
@@ -148,7 +160,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             } else {
                 println!("{}", values_to_print.join("\t"));
             }
-        } else if !args.raw && !records.is_empty() {
+        } else if !args.raw && !dataset.is_empty() {
             println!("Could not select a random entry (unexpected).");
         }
     }

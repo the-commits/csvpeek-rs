@@ -24,10 +24,6 @@ impl Dataset {
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
-
-    pub fn has_no_records(&self) -> bool {
-        self.records.is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -71,6 +67,5 @@ mod tests {
     fn test_is_empty() {
         let ds = Dataset::new(vec!["H".to_string()], vec![]);
         assert!(ds.is_empty());
-        assert!(ds.has_no_records());
     }
 }
