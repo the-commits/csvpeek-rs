@@ -1,0 +1,222 @@
+use std::path::PathBuf;
+
+use clap::Parser;
+
+use crate::domain::filter::{FilterCondition, Operator};
+
+pub fn parse_filter_arg(s: &str) -> Result<FilterCondition, String> {
+    let (key_str_full, op, val_str_full) = if let Some((k, v)) = s.split_once("!=") {
+        (k, Operator::NotEq, v)
+    } else if let Some((k, v)) = s.split_once(">=") {
+        (k, Operator::GtEq, v)
+    } else if let Some((k, v)) = s.split_once("<=") {
+        (k, Operator::LtEq, v)
+    } else if let Some((k, v)) = s.split_once('=') {
+        (k, Operator::Eq, v)
+    } else if let Some((k, v)) = s.split_once('>') {
+        (k, Operator::Gt, v)
+    } else if let Some((k, v)) = s.split_once('<') {
+        (k, Operator::Lt, v)
+    } else {
+        return Err(format!(
+            "Invalid filter format: Operator (e.g., =, !=, >, <, >=, <=) missing or unrecognized in '{}'. Expected COLUMN<OP>VALUE.", s
+        ));
+    };
+
+    let key = key_str_full.trim().to_string();
+
+    if key.is_empty() {
+        return Err(format!(
+            "Invalid filter format: Column name cannot be empty in '{}'. Expected COLUMN<OP>VALUE.",
+            s
+        ));
+    }
+
+    if key.chars().any(|c| "<>=!".contains(c)) {
+        return Err(format!(
+            "Invalid filter format: Column name '{}' is malformed (contains operator characters) in filter string '{}'.", key, s
+        ));
+    }
+
+    Ok(FilterCondition::new(
+        key,
+        op,
+        val_str_full.trim().to_string(),
+    ))
+}
+
+const LONG_ABOUT: &str =
+    "csvpeek-rs: Quickly Inspect and Process Your CSV Data from the Command Line
+
+`csvpeek-rs` is a fast and flexible command-line utility, written in Rust, 
+designed to make peeking into and processing CSV (Comma-Separated Values) 
+files effortless directly from your terminal. Whether you need a quick 
+glance at a large CSV, extract specific information, or prepare data for 
+further command-line processing, `csvpeek-rs` offers a streamlined experience.
+
+Core Functionalities:
+
+* Versatile Data Input:
+    * Process individual CSV files using the -f <file> flag.
+    * Read data directly from stdin by specifying -f - or by piping 
+        output from other commands.
+    * Aggregate data from all .csv files within a specified directory 
+        using the -d <directory> flag. `csvpeek-rs` intelligently handles 
+        header matching, merging data from files with identical headers 
+        and warning about those that differ.
+    * If no input is specified and stdin is a terminal, `csvpeek-rs` 
+        provides helpful usage instructions and exits.
+
+* Flexible Data Display & Extraction:
+    * List Mode (--list): Display rows from your CSV data. By default, 
+        it shows the first column, but you can specify any column(s) using 
+        --columns \"Column Name\" (or -c \"Col1,Col2\").
+    * Random Row Selection: If no mode (like --list) is specified, 
+        `csvpeek-rs` will pick and display a single random row (from the 
+        chosen display column(s)), perfect for sampling data.
+    * Customizable Display Column(s) (--columns): Choose exactly 
+        which column's data you want to see for both listing and random selection.
+
+* Powerful Filtering:
+    * Precisely filter rows using the --filter \"COLUMN<OP>VALUE\" syntax 
+        (e.g., \"Age>=30\", \"City!=London\"). OP can be =, !=, >, <, >=, <=. 
+        This can be repeated for multiple AND-conditions.
+    * Comparisons are case-insensitive for = and !=. For ordering operators, 
+        numeric comparison is attempted first; if that fails, a lexicographical 
+        string comparison is performed.
+    * Allows you to quickly drill down to the data you need.
+
+* Unix-Friendly Output:
+    * Raw Mode (--raw): Output only the data values, one per line, 
+        without any headers, numbering, or informational messages. 
+        This makes it ideal for piping the output of `csvpeek-rs` into 
+        other standard Unix tools like grep, sort, awk, or for use in scripts.
+
+`csvpeek-rs` aims to be a simple yet powerful addition to your command-line 
+data toolkit, combining the performance of Rust with a user-friendly 
+interface for common CSV operations.";
+
+#[derive(Parser, Debug)]
+#[clap(
+    name = env!("CARGO_PKG_NAME"),
+    author = env!("CARGO_PKG_AUTHORS"),
+    version = env!("CARGO_PKG_VERSION"),
+    about = env!("CARGO_PKG_DESCRIPTION"),
+    long_about = LONG_ABOUT
+)]
+pub struct Args {
+    /// Display the list (first column by default).
+    #[clap(short, long, group = "mode")]
+    pub list: bool,
+
+    /// Filter the list based on COLUMN<OP>VALUE (e.g., "Age>=30", "City!=London").
+    /// OP can be =, !=, >, <, >=, <=. Can be repeated for multiple AND conditions.
+    /// Used with --list.
+    #[clap(long, value_parser = parse_filter_arg, requires = "list", num_args = 0..)]
+    pub filter: Option<Vec<FilterCondition>>,
+
+    /// Path to a single CSV data file. Use "-" to read from stdin.
+    /// If neither -f nor -d is given, an attempt to read from stdin (if piped) or show help.
+    #[clap(long, short = 'f')]
+    pub data_file: Option<PathBuf>,
+
+    /// Path to a directory containing CSV files to merge.
+    /// Takes precedence over --data-file if --main-header-file is not also used to clarify source.
+    #[clap(long, short = 'd')]
+    pub directory: Option<PathBuf>,
+
+    /// Specify a file within the input directory (used with -d/--directory)
+    /// to define the main headers against which other files will be compared.
+    #[clap(
+        long = "main-header-file",
+        short = 'm',
+        value_name = "FILENAME",
+        requires = "directory"
+    )]
+    pub main_header_file: Option<String>,
+
+    /// Specify column(s) to display. Use comma-separated values or repeat the flag.
+    /// Defaults to the first column if not specified.
+    #[clap(long = "columns", short = 'c', value_delimiter = ',')]
+    pub columns: Option<Vec<String>>,
+
+    /// Output raw data values only, one per line (for piping).
+    #[clap(long)]
+    pub raw: bool,
+
+    /// Display only the header row from the CSV data and exit.
+    /// Cannot be used with --list, --filter, --columns, or --raw.
+    #[clap(long, conflicts_with_all = ["list", "filter", "columns", "raw"])]
+    pub headers: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_filter_arg_valid_ops() {
+        let r = parse_filter_arg("Col=Val").unwrap();
+        assert_eq!(r.column, "Col");
+        assert_eq!(r.operator, Operator::Eq);
+        assert_eq!(r.value, "Val");
+
+        let r = parse_filter_arg("Col!=Val").unwrap();
+        assert_eq!(r.column, "Col");
+        assert_eq!(r.operator, Operator::NotEq);
+
+        let r = parse_filter_arg("Col>Val").unwrap();
+        assert_eq!(r.operator, Operator::Gt);
+
+        let r = parse_filter_arg("Col<Val").unwrap();
+        assert_eq!(r.operator, Operator::Lt);
+
+        let r = parse_filter_arg("Col>=Val").unwrap();
+        assert_eq!(r.operator, Operator::GtEq);
+
+        let r = parse_filter_arg("Col<=Val").unwrap();
+        assert_eq!(r.operator, Operator::LtEq);
+
+        let r = parse_filter_arg("  Col  >=  Val  ").unwrap();
+        assert_eq!(r.column, "Col");
+        assert_eq!(r.operator, Operator::GtEq);
+        assert_eq!(r.value, "Val");
+    }
+
+    #[test]
+    fn test_parse_filter_arg_invalid_ops_or_format() {
+        assert!(parse_filter_arg("ColVal").is_err());
+        assert!(parse_filter_arg("Col<>Val").is_err());
+        let r = parse_filter_arg("Col><Val").unwrap();
+        assert_eq!(r.operator, Operator::Gt);
+        assert_eq!(r.value, "<Val");
+    }
+
+    #[test]
+    fn test_parse_filter_arg_empty_key_error() {
+        let result = parse_filter_arg("=Value");
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.contains("Column name cannot be empty"));
+        }
+
+        let result_op = parse_filter_arg(">=Value");
+        assert!(result_op.is_err());
+        if let Err(e) = result_op {
+            assert!(e.contains("Column name cannot be empty"));
+        }
+    }
+
+    #[test]
+    fn test_parse_filter_arg_empty_value_is_ok() {
+        let r = parse_filter_arg("Col=").unwrap();
+        assert_eq!(r.column, "Col");
+        assert_eq!(r.operator, Operator::Eq);
+        assert_eq!(r.value, "");
+
+        let r = parse_filter_arg("Col>=").unwrap();
+        assert_eq!(r.column, "Col");
+        assert_eq!(r.operator, Operator::GtEq);
+        assert_eq!(r.value, "");
+    }
+}
