@@ -1,11 +1,10 @@
 mod domain;
+mod infrastructure;
 
 use clap::{CommandFactory, Parser};
-use rand::seq::IndexedRandom;
 use std::error::Error;
 use std::fmt;
-use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,193 +172,14 @@ struct Args {
     headers: bool,
 }
 
-fn parse_csv_from_reader<R: Read>(
-    reader_source: R,
-    load_records: bool,
-) -> Result<(Vec<String>, Vec<csv::StringRecord>), Box<dyn Error>> {
-    let mut reader = csv::Reader::from_reader(reader_source);
-    let headers = reader
-        .headers()?
-        .iter()
-        .map(String::from)
-        .collect::<Vec<String>>();
-    if headers.is_empty() {
-        return Err("CSV data is missing headers or is empty.".into());
-    }
-
-    if !load_records {
-        return Ok((headers, Vec::new()));
-    }
-
-    let mut records_data = Vec::new();
-    for result in reader.records() {
-        let record: csv::StringRecord = result?;
-        records_data.push(record);
-    }
-    Ok((headers, records_data))
-}
-
-fn load_data_from_csv(
-    filepath: &PathBuf,
-    load_records: bool,
-) -> Result<(Vec<String>, Vec<csv::StringRecord>), Box<dyn Error>> {
-    let file = fs::File::open(filepath)?;
-    parse_csv_from_reader(file, load_records)
-}
-
-fn load_data_from_stdin(
-    load_records: bool,
-) -> Result<(Vec<String>, Vec<csv::StringRecord>), Box<dyn Error>> {
-    let stdin = io::stdin();
-    parse_csv_from_reader(stdin.lock(), load_records)
-}
-
-fn load_data_from_directory(
-    dir_path: &PathBuf,
-    be_quiet: bool,
-    load_records: bool,
-    specified_main_header_filename: &Option<String>,
-) -> Result<(Vec<String>, Vec<csv::StringRecord>), Box<dyn Error>> {
-    let mut csv_file_paths: Vec<PathBuf> = fs::read_dir(dir_path)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().map_or(false, |ext| ext == "csv"))
-        .collect();
-    csv_file_paths.sort();
-
-    if csv_file_paths.is_empty() {
-        return Err(format!("No CSV files found in directory '{}'.", dir_path.display()).into());
-    }
-
-    let mut main_headers_option: Option<Vec<String>> = None;
-
-    if let Some(filename_str) = specified_main_header_filename {
-        let main_header_path = dir_path.join(filename_str);
-        if !csv_file_paths.iter().any(|p| p == &main_header_path) {
-            return Err(format!("Specified main header file '{}' not found or is not a .csv file in directory '{}'.", filename_str, dir_path.display()).into());
-        }
-        if !be_quiet {
-            println!(
-                "Attempting to set main headers from specified file: {}",
-                main_header_path.display()
-            );
-        }
-        match load_data_from_csv(&main_header_path, false) {
-            Ok((headers_from_file, _)) => {
-                if headers_from_file.is_empty() {
-                    return Err(format!(
-                        "Specified main header file '{}' is empty or has no headers.",
-                        main_header_path.display()
-                    )
-                    .into());
-                }
-                main_headers_option = Some(headers_from_file);
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Failed to load headers from specified main header file '{}': {}",
-                    main_header_path.display(),
-                    e
-                )
-                .into());
-            }
-        }
-    } else {
-        for path in &csv_file_paths {
-            if !be_quiet {
-                println!(
-                    "Attempting to determine main headers from: {}",
-                    path.display()
-                );
-            }
-            match load_data_from_csv(path, false) {
-                Ok((headers_from_file, _)) => {
-                    if !headers_from_file.is_empty() {
-                        main_headers_option = Some(headers_from_file);
-                        break;
-                    } else if !be_quiet {
-                        eprintln!(
-                            "Warning: File '{}' has no headers. Trying next file for main headers.",
-                            path.display()
-                        );
-                    }
-                }
-                Err(e) => {
-                    if !be_quiet {
-                        eprintln!("Warning: Could not read file '{}' to determine main headers: {}. Trying next.", path.display(), e);
-                    }
-                }
-            }
-        }
-    }
-
-    let final_main_headers = main_headers_option.ok_or_else(|| {
-        format!(
-            "Could not determine main headers from any suitable file in directory '{}'.",
-            dir_path.display()
-        )
-    })?;
-
-    let mut combined_records: Vec<csv::StringRecord> = Vec::new();
-    let mut files_contributed_records = 0;
-
-    if load_records {
-        for path in &csv_file_paths {
-            if !be_quiet {
-                println!("Processing file for data: {}", path.display());
-            }
-            match load_data_from_csv(path, true) {
-                Ok((current_headers, records_chunk)) => {
-                    if current_headers == final_main_headers {
-                        combined_records.extend(records_chunk);
-                        files_contributed_records += 1;
-                    } else if !be_quiet {
-                        eprintln!("Warning: Headers in file '{}' do not match main headers. Skipping records from this file.", path.display());
-                    }
-                }
-                Err(e) => {
-                    if !be_quiet {
-                        eprintln!("Warning: Could not read or parse CSV file '{}' for records: {}. Skipping.", path.display(), e);
-                    }
-                }
-            }
-        }
-    } else {
-        for path in &csv_file_paths {
-            if let Ok((current_headers, _)) = load_data_from_csv(path, false) {
-                if current_headers == final_main_headers {
-                    files_contributed_records += 1;
-                }
-            }
-        }
-    }
-
-    if files_contributed_records == 0 {
-        let for_what_msg = if load_records {
-            " with records"
-        } else {
-            " (for header consistency check)"
-        };
-        return Err(format!(
-            "No CSV files{} matching main headers ({:?}) found/processed in directory '{}'.",
-            for_what_msg,
-            final_main_headers,
-            dir_path.display()
-        )
-        .into());
-    }
-
-    Ok((final_main_headers, combined_records))
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
 
     let should_load_records = !args.headers;
 
-    let (headers, records): (Vec<String>, Vec<csv::StringRecord>) = {
+    let dataset = {
         if let Some(dir_path) = &args.directory {
-            load_data_from_directory(
+            infrastructure::load_data_from_directory(
                 dir_path,
                 args.raw || args.headers,
                 should_load_records,
@@ -370,12 +190,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if !args.raw && !args.headers && std::io::stdin().is_terminal() {
                     println!("Reading CSV data from stdin (specified by '-f -')...");
                 }
-                load_data_from_stdin(should_load_records)?
+                infrastructure::load_data_from_stdin(should_load_records)?
             } else {
                 if !args.raw && !args.headers {
                     println!("Reading CSV file: {}", file_path.display());
                 }
-                load_data_from_csv(file_path, should_load_records)?
+                infrastructure::load_data_from_csv(file_path, should_load_records)?
             }
         } else {
             if std::io::stdin().is_terminal() {
@@ -386,10 +206,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if !args.raw && !args.headers {
                     println!("No input file specified, reading CSV data from piped stdin...");
                 }
-                load_data_from_stdin(should_load_records)?
+                infrastructure::load_data_from_stdin(should_load_records)?
             }
         }
     };
+    let headers = dataset.headers;
+    let records = dataset.records;
 
     if args.headers {
         if headers.is_empty() {
@@ -596,8 +418,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     } else {
-        let mut rng = rand::rng();
-        if let Some(random_record) = records.choose(&mut rng) {
+        if let Some(random_record) = domain::selection::select_random(&records) {
             let mut values_to_print = Vec::new();
             for &idx in &display_column_indices {
                 let value =
