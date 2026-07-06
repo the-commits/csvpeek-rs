@@ -1,3 +1,4 @@
+mod application;
 mod domain;
 mod infrastructure;
 mod presentation;
@@ -65,130 +66,46 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let columns_to_display_names: Vec<String> = if let Some(ref specified_cols_args) = args.columns
-    {
-        let mut valid_cols = Vec::new();
-        for col_name_arg in specified_cols_args {
-            if let Some(found_header) = headers
-                .iter()
-                .find(|h| h.eq_ignore_ascii_case(col_name_arg))
-            {
-                valid_cols.push(found_header.clone());
-            } else {
-                if !args.raw {
-                    eprintln!(
-                        "Error: Specified display column '{}' not found in CSV headers: {:?}",
-                        col_name_arg, headers
-                    );
-                }
-                std::process::exit(1);
-            }
-        }
-        if valid_cols.is_empty() {
-            if !args.raw {
-                eprintln!(
-                    "Error: No valid display columns were specified (or provided list was empty)."
-                );
-            }
-            std::process::exit(1);
-        }
-        valid_cols
-    } else {
-        vec![headers
-            .first()
-            .ok_or_else(|| {
-                Box::<dyn Error>::from(
-                    "No headers found in data (cannot determine default display column).",
-                )
-            })?
-            .clone()]
-    };
-
-    let display_column_indices: Vec<usize> = columns_to_display_names
-        .iter()
-        .map(|name| {
-            headers
-                .iter()
-                .position(|h| h == name)
-                .expect("Internal error: Validated display column name not found in headers during index lookup.")
-        })
-        .collect();
+    let resolved = application::resolve_display_columns(&headers, &args.columns, args.raw)?;
 
     if args.list {
         let mut list_title = String::new();
         if !args.raw {
-            let display_cols_str = columns_to_display_names.join(", ");
-            let source_name_str = if let Some(dir_path) = &args.directory {
-                format!("directory '{}'", dir_path.display())
-            } else if let Some(file_path) = &args.data_file {
-                if file_path.to_string_lossy() == "-" {
-                    "stdin".to_string()
-                } else {
-                    format!("file '{}'", file_path.display())
-                }
-            } else {
-                "stdin".to_string()
-            };
+            let source_name = application::format_source_name(&args.directory, &args.data_file);
             list_title = format!(
                 "List from {} (displaying column(s): {})",
-                source_name_str, display_cols_str
+                source_name,
+                resolved.names.join(", ")
             );
         }
 
-        let records_to_process_refs: Vec<&csv::StringRecord> = if let Some(filters) = &args.filter {
-            let mut validated_filters: Vec<(usize, &domain::filter::FilterCondition)> = Vec::new();
-            for filter in filters {
-                if let Some(idx) = headers
-                    .iter()
-                    .position(|h| h.eq_ignore_ascii_case(&filter.column))
-                {
-                    validated_filters.push((idx, filter));
-                } else {
-                    if !args.raw {
-                        eprintln!(
-                            "Error: Filter column '{}' not found in CSV file headers: {:?}",
-                            filter.column, headers
-                        );
-                    }
-                    std::process::exit(1);
-                }
-            }
+        let records_to_process = if let Some(filters) = &args.filter {
+            let validated = application::validate_filters(&headers, filters, args.raw);
 
-            if !args.raw && !validated_filters.is_empty() {
-                let filter_descriptions: Vec<String> = filters
-                    .iter()
-                    .map(|f| format!("{} {} '{}'", f.column, f.operator, f.value))
-                    .collect();
+            if !args.raw && !validated.is_empty() {
                 list_title = format!(
                     "{} filtered where {}",
                     list_title,
-                    filter_descriptions.join(" AND ")
+                    application::format_filter_descriptions(filters)
                 );
             }
 
-            records
-                .iter()
-                .filter(|record| {
-                    validated_filters
-                        .iter()
-                        .all(|(col_idx, filter)| filter.matches(record, *col_idx))
-                })
-                .collect()
+            application::filter_records(&records, &validated)
         } else {
             records.iter().collect()
         };
 
         if !args.raw {
-            if records_to_process_refs.is_empty() {
+            if records_to_process.is_empty() {
                 if args.filter.is_some() {
                     println!("No entries matched your filter.");
                 }
             } else {
                 println!("{}", list_title);
                 let mut lines_buffer: Vec<String> = Vec::new();
-                for record_ref in &records_to_process_refs {
+                for record_ref in &records_to_process {
                     let mut current_line_values = Vec::new();
-                    for &idx in &display_column_indices {
+                    for &idx in &resolved.indices {
                         let value = record_ref.get(idx).unwrap_or("[N/A]");
                         current_line_values.push(value.to_string());
                     }
@@ -200,9 +117,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
         } else {
-            for record_ref in &records_to_process_refs {
+            for record_ref in &records_to_process {
                 let mut current_line_values = Vec::new();
-                for &idx in &display_column_indices {
+                for &idx in &resolved.indices {
                     let value = record_ref.get(idx).unwrap_or("");
                     current_line_values.push(value.to_string());
                 }
@@ -210,9 +127,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     } else {
-        if let Some(random_record) = domain::selection::select_random(&records) {
+        if let Some(random_record) = application::select_random_record(&records) {
             let mut values_to_print = Vec::new();
-            for &idx in &display_column_indices {
+            for &idx in &resolved.indices {
                 let value =
                     random_record
                         .get(idx)
@@ -221,21 +138,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
 
             if !args.raw {
-                let display_cols_str = columns_to_display_names.join(", ");
-                let source_name = if let Some(dir_path) = &args.directory {
-                    format!("directory '{}'", dir_path.display())
-                } else if let Some(file_path) = &args.data_file {
-                    if file_path.to_string_lossy() == "-" {
-                        "stdin".to_string()
-                    } else {
-                        format!("file '{}'", file_path.display())
-                    }
-                } else {
-                    "stdin".to_string()
-                };
+                let source_name = application::format_source_name(&args.directory, &args.data_file);
                 println!(
                     "Random entry (from column(s) '{}' in {}): {}",
-                    display_cols_str,
+                    resolved.names.join(", "),
                     source_name,
                     values_to_print.join("\t")
                 );
