@@ -1,9 +1,8 @@
 //! Every character encoding of the WHATWG Encoding Standard (as implemented by
 //! encoding_rs) is round-tripped through the CLI: a CSV is written in that
 //! encoding, read back with `--encoding`, and must come out as the original text.
-mod common;
 
-use common::{bin, write, SCRIPTS};
+use crate::common::{bin, write, SCRIPTS};
 use encoding_rs::Encoding;
 use tempfile::tempdir;
 

@@ -1,7 +1,6 @@
 //! Directory and input robustness: no data may be dropped silently.
-mod common;
 
-use common::{bin, write};
+use crate::common::{bin, write};
 use predicates::prelude::*;
 use tempfile::tempdir;
 
@@ -145,4 +144,97 @@ fn spaces_around_fields_and_column_names_are_ignored() {
         .assert()
         .success()
         .stdout("A\t2001\nB\t2002\n");
+}
+
+// ---------------------------------------------------------------------------
+// Matrix: extension case of the data files x position of a stray file with other
+// headers x --main-header-file choice x a malformed row in the second data file.
+
+#[derive(Clone, Copy, Debug)]
+enum Main {
+    Majority,
+    DataFile,
+    StrayFile,
+}
+
+#[test]
+fn every_directory_layout_combination() {
+    let mut runs = 0;
+    for ext in ["csv", "CSV", "Csv"] {
+        for stray in ["00_stray.csv", "zz_stray.csv"] {
+            for main in [Main::Majority, Main::DataFile, Main::StrayFile] {
+                for malformed in [false, true] {
+                    directory_case(ext, stray, main, malformed);
+                    runs += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(runs, 3 * 2 * 3 * 2);
+}
+
+fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool) {
+    let dir = tempdir().unwrap();
+    let (d1, d2) = (format!("d1.{ext}"), format!("d2.{ext}"));
+    write(dir.path(), &d1, "A,B\nα,1\nβ,2\n");
+    let body = if malformed {
+        "A,B\nγ,3\n9,9,9\nδ,4\n"
+    } else {
+        "A,B\nγ,3\nδ,4\n"
+    };
+    write(dir.path(), &d2, body);
+    write(dir.path(), stray, "Z\nz\n");
+
+    let mut cmd = bin();
+    cmd.current_dir(dir.path())
+        .args(["-d", ".", "--list", "--raw"]);
+    match main {
+        Main::Majority => &mut cmd,
+        Main::DataFile => cmd.args(["-m", &d1]),
+        Main::StrayFile => cmd.args(["-m", stray]),
+    };
+    let out = cmd.output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    );
+    let at = format!("{ext}/{stray}/{main:?}/malformed={malformed}");
+    let skipped = |name: &str| {
+        format!("Warning: Headers in file './{name}' do not match main headers. Skipping records from this file.\n")
+    };
+
+    if let Main::StrayFile = main {
+        assert_eq!(stdout, "z\n", "{at}");
+        assert_eq!(stderr, format!("{}{}", skipped(&d1), skipped(&d2)), "{at}");
+        assert_eq!(out.status.code(), Some(0), "{at}");
+        return;
+    }
+    assert_eq!(stdout, "α\nβ\nγ\nδ\n", "{at}");
+    let mut expected = skipped(stray);
+    if malformed {
+        expected.push_str(&format!(
+            "Warning: Skipping malformed record in './{d2}' at line 3: found 3 field(s), expected 2.\n\
+             Error: 1 malformed record(s) skipped; the output is incomplete.\n"
+        ));
+    }
+    assert_eq!(stderr, expected, "{at}");
+    assert_eq!(
+        out.status.code(),
+        Some(if malformed { 1 } else { 0 }),
+        "{at}"
+    );
+}
+
+#[test]
+fn missing_main_header_file_is_an_error() {
+    let dir = tempdir().unwrap();
+    write(dir.path(), "a.csv", "A\n1\n");
+    bin()
+        .current_dir(dir.path())
+        .args(["-d", ".", "-m", "nope.csv", "--list"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "Specified main header file 'nope.csv' not found",
+        ));
 }

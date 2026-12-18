@@ -1,7 +1,6 @@
 //! Filter semantics across scripts, numbers and operator parsing.
-mod common;
 
-use common::{bin, scripts_csv, write, SCRIPTS};
+use crate::common::{bin, scripts_csv, write, SCRIPTS};
 use predicates::prelude::*;
 use tempfile::tempdir;
 
@@ -122,4 +121,105 @@ fn angle_bracket_not_equal_is_rejected_with_a_hint() {
     list_raw("A\n1\n", &["--filter", "A<>1"])
         .code(2)
         .stderr(predicate::str::contains("use != for 'not equal'"));
+}
+
+// ---------------------------------------------------------------------------
+// Matrix: every operator x every kind of filter value x every kind of cell.
+// The expected rows come from `reference`, an independent statement of the rules.
+
+const CELLS: [&str; 11] = [
+    "1990",
+    "2001",
+    "9007199254740993",
+    "1.5",
+    "-3",
+    "N/A",
+    "",
+    "apple",
+    "Banana",
+    "ПРИВЕТ",
+    "straße",
+];
+const VALUES: [&str; 7] = [
+    "2000",
+    "9007199254740992",
+    "1.5",
+    "banana",
+    "привет",
+    "STRASSE",
+    "N/A",
+];
+const OPERATORS: [&str; 6] = ["=", "!=", "<", ">", "<=", ">="];
+
+#[derive(Clone, Copy)]
+enum Num {
+    Int(i128),
+    Float(f64),
+}
+
+fn number(text: &str) -> Option<Num> {
+    text.parse::<i128>()
+        .map(Num::Int)
+        .ok()
+        .or_else(|| text.parse::<f64>().ok().map(Num::Float))
+}
+
+fn order(a: Num, b: Num) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Num::Int(x), Num::Int(y)) => Some(x.cmp(&y)),
+        (Num::Int(x), Num::Float(y)) => (x as f64).partial_cmp(&y),
+        (Num::Float(x), Num::Int(y)) => x.partial_cmp(&(y as f64)),
+        (Num::Float(x), Num::Float(y)) => x.partial_cmp(&y),
+    }
+}
+
+/// The filter rules, stated independently of the implementation.
+fn reference(cell: &str, op: &str, value: &str) -> bool {
+    let equal = caseless::default_caseless_match_str(cell, value);
+    let ordering = match number(value) {
+        Some(wanted) => number(cell).and_then(|have| order(have, wanted)),
+        None => Some(cell.cmp(value)),
+    };
+    match op {
+        "=" => equal,
+        "!=" => !equal,
+        "<" => ordering.is_some_and(|o| o.is_lt()),
+        ">" => ordering.is_some_and(|o| o.is_gt()),
+        "<=" => ordering.is_some_and(|o| o.is_le()),
+        _ => ordering.is_some_and(|o| o.is_ge()),
+    }
+}
+
+#[test]
+fn every_operator_with_every_value_and_cell_kind() {
+    let mut csv = String::from("V,Id\n");
+    for (id, cell) in CELLS.iter().enumerate() {
+        csv.push_str(&format!("{cell},{id}\n"));
+    }
+    let mut runs = 0;
+    for op in OPERATORS {
+        for value in VALUES {
+            let expected: String = CELLS
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| reference(cell, op, value))
+                .map(|(id, _)| format!("{id}\n"))
+                .collect();
+            let filter = format!("V{op}{value}");
+            let got = list_raw(&csv, &["-c", "Id", "--filter", &filter]).success();
+            let stdout = String::from_utf8(got.get_output().stdout.clone()).unwrap();
+            assert_eq!(stdout, expected, "--filter {filter}");
+            runs += 1;
+        }
+    }
+    assert_eq!(runs, OPERATORS.len() * VALUES.len());
+}
+
+#[test]
+fn filter_without_operator_or_column_is_a_usage_error() {
+    for bad in ["Year", "=1990", ">=", "A!b"] {
+        list_raw("A\n1\n", &["--filter", bad])
+            .code(2)
+            .stderr(predicate::str::contains("Invalid filter"));
+    }
 }
