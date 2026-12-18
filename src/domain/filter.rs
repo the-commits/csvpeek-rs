@@ -1,4 +1,6 @@
 use csv::StringRecord;
+
+use crate::domain::text;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -39,50 +41,85 @@ impl fmt::Display for Operator {
     }
 }
 
+/// A number read from a cell or a filter value. Integers stay exact (`i128`),
+/// so large IDs compare correctly; anything else numeric is an `f64`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Number {
+    Int(i128),
+    Float(f64),
+}
+
+impl Number {
+    pub fn parse(text: &str) -> Option<Number> {
+        let text = text.trim();
+        text.parse::<i128>()
+            .map(Number::Int)
+            .or_else(|_| text.parse::<f64>().map(Number::Float))
+            .ok()
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Number::Int(i) => i as f64,
+            Number::Float(f) => f,
+        }
+    }
+
+    /// Orders two numbers; `None` when one of them is NaN.
+    pub fn compare(self, other: Number) -> Option<Ordering> {
+        match (self, other) {
+            (Number::Int(a), Number::Int(b)) => Some(a.cmp(&b)),
+            (a, b) => a.as_f64().partial_cmp(&b.as_f64()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FilterCondition {
     pub column: String,
     pub operator: Operator,
     pub value: String,
+    /// The value's canonical caseless form, used by `=` and `!=`.
+    folded: String,
+    /// The value as a number, when it is one; ordering then needs a numeric cell.
+    number: Option<Number>,
 }
 
 impl FilterCondition {
     pub fn new(column: String, operator: Operator, value: String) -> Self {
+        let folded = text::fold(&value);
+        let number = Number::parse(&value);
         FilterCondition {
             column,
             operator,
             value,
+            folded,
+            number,
         }
     }
 
     pub fn matches(&self, record: &StringRecord, column_index: usize) -> bool {
-        let Some(value_in_record) = record.get(column_index) else {
+        let Some(cell) = record.get(column_index) else {
             return false;
         };
-        match self.operator {
-            Operator::Eq | Operator::NotEq => {
-                let equal = value_in_record.eq_ignore_ascii_case(&self.value);
-                self.operator.accepts(if equal {
-                    Ordering::Equal
-                } else {
-                    Ordering::Less
-                })
-            }
-            _ => self
-                .compare(value_in_record)
-                .is_some_and(|ordering| self.operator.accepts(ordering)),
-        }
+        let ordering = match self.operator {
+            Operator::Eq | Operator::NotEq => Some(if text::caseless_eq(cell, &self.folded) {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            }),
+            _ => self.compare(cell),
+        };
+        ordering.is_some_and(|o| self.operator.accepts(o))
     }
 
-    /// Orders a cell against the filter value: numerically when both parse as
-    /// numbers, otherwise as strings. `None` when a number is NaN.
-    fn compare(&self, value_in_record: &str) -> Option<Ordering> {
-        match (
-            value_in_record.trim().parse::<f64>(),
-            self.value.trim().parse::<f64>(),
-        ) {
-            (Ok(record_num), Ok(filter_num)) => record_num.partial_cmp(&filter_num),
-            _ => Some(value_in_record.cmp(self.value.as_str())),
+    /// Orders a cell against the filter value. A numeric filter value needs a
+    /// numeric cell (`None` otherwise, so text like "N/A" never passes `>=1990`);
+    /// a text filter value compares as text.
+    fn compare(&self, cell: &str) -> Option<Ordering> {
+        match self.number {
+            Some(wanted) => Number::parse(cell)?.compare(wanted),
+            None => Some(cell.cmp(self.value.as_str())),
         }
     }
 }
@@ -188,6 +225,38 @@ mod tests {
         for op in [Operator::Lt, Operator::Gt, Operator::LtEq, Operator::GtEq] {
             assert!(!cond(op, "1").matches(&rec, 0), "{op}");
         }
+    }
+
+    #[test]
+    fn test_number_parse_and_compare() {
+        assert_eq!(Number::parse(" 42 "), Some(Number::Int(42)));
+        assert_eq!(Number::parse("-1.5"), Some(Number::Float(-1.5)));
+        assert_eq!(Number::parse("N/A"), None);
+        let big = Number::parse("9007199254740993").unwrap();
+        let near = Number::parse("9007199254740992").unwrap();
+        assert_eq!(big.compare(near), Some(Ordering::Greater));
+        assert_eq!(
+            Number::Int(2).compare(Number::Float(1.5)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(Number::Float(f64::NAN).compare(Number::Int(1)), None);
+    }
+
+    #[test]
+    fn test_numeric_filter_rejects_text_cells() {
+        let rec = |v: &str| StringRecord::from(vec![v.to_string()]);
+        let f = cond(Operator::GtEq, "1990");
+        assert!(f.matches(&rec("1991"), 0));
+        assert!(!f.matches(&rec("N/A"), 0));
+        assert!(!f.matches(&rec(""), 0));
+    }
+
+    #[test]
+    fn test_equality_is_caseless_in_any_script() {
+        let rec = |v: &str| StringRecord::from(vec![v.to_string()]);
+        assert!(cond(Operator::Eq, "ПРИВЕТ").matches(&rec("привет"), 0));
+        assert!(cond(Operator::Eq, "STRASSE").matches(&rec("straße"), 0));
+        assert!(!cond(Operator::NotEq, "ÅSA").matches(&rec("åsa"), 0));
     }
 
     #[test]

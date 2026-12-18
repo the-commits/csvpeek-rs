@@ -9,10 +9,12 @@ impl Schema {
         Schema { headers }
     }
 
+    /// Position of the header that matches `name` caselessly, in any script.
     pub fn column_index(&self, name: &str) -> Option<usize> {
+        let folded = crate::domain::text::fold(name);
         self.headers
             .iter()
-            .position(|h| h.eq_ignore_ascii_case(name))
+            .position(|h| crate::domain::text::caseless_eq(h, &folded))
     }
 }
 
@@ -35,5 +37,13 @@ mod tests {
         assert_eq!(s.column_index("name"), Some(0));
         assert_eq!(s.column_index("AGE"), Some(1));
         assert_eq!(s.column_index("Unknown"), None);
+    }
+
+    #[test]
+    fn test_column_index_in_any_script() {
+        let s = Schema::new(vec!["Låt".into(), "Straße".into(), "Ονομα".into()]);
+        assert_eq!(s.column_index("LÅT"), Some(0));
+        assert_eq!(s.column_index("STRASSE"), Some(1));
+        assert_eq!(s.column_index("ΟΝΟΜΑ"), Some(2));
     }
 }

@@ -19,20 +19,34 @@ pub fn parse_encoding(label: &str) -> Result<&'static Encoding, String> {
     })
 }
 
+/// Finds the first operator from the left, so operator characters later in the
+/// value stay part of the value (`Expr=a>=b` is `Expr` = `a>=b`). At that
+/// position a two-character operator wins over its one-character prefix.
+fn split_operator(s: &str) -> Result<Option<(&str, Operator, &str)>, String> {
+    const OPERATORS: [(&str, Operator); 6] = [
+        ("!=", Operator::NotEq),
+        (">=", Operator::GtEq),
+        ("<=", Operator::LtEq),
+        ("=", Operator::Eq),
+        (">", Operator::Gt),
+        ("<", Operator::Lt),
+    ];
+    for (pos, _) in s.match_indices(['!', '<', '>', '=']) {
+        let rest = &s[pos..];
+        if rest.starts_with("<>") {
+            return Err(format!(
+                "Invalid filter '{s}': '<>' is not an operator; use != for 'not equal'."
+            ));
+        }
+        if let Some((token, op)) = OPERATORS.iter().find(|(t, _)| rest.starts_with(t)) {
+            return Ok(Some((&s[..pos], *op, &rest[token.len()..])));
+        }
+    }
+    Ok(None)
+}
+
 pub fn parse_filter_arg(s: &str) -> Result<FilterCondition, String> {
-    let (key_str_full, op, val_str_full) = if let Some((k, v)) = s.split_once("!=") {
-        (k, Operator::NotEq, v)
-    } else if let Some((k, v)) = s.split_once(">=") {
-        (k, Operator::GtEq, v)
-    } else if let Some((k, v)) = s.split_once("<=") {
-        (k, Operator::LtEq, v)
-    } else if let Some((k, v)) = s.split_once('=') {
-        (k, Operator::Eq, v)
-    } else if let Some((k, v)) = s.split_once('>') {
-        (k, Operator::Gt, v)
-    } else if let Some((k, v)) = s.split_once('<') {
-        (k, Operator::Lt, v)
-    } else {
+    let Some((key_str_full, op, val_str_full)) = split_operator(s)? else {
         return Err(format!(
             "Invalid filter format: Operator (e.g., =, !=, >, <, >=, <=) missing or unrecognized in '{}'. Expected COLUMN<OP>VALUE.", s
         ));
@@ -106,9 +120,16 @@ Core Functionalities:
     * Precisely filter rows using the --filter \"COLUMN<OP>VALUE\" syntax 
         (e.g., \"Age>=30\", \"City!=London\"). OP can be =, !=, >, <, >=, <=. 
         This can be repeated for multiple AND-conditions.
-    * Comparisons are case-insensitive for = and !=. For ordering operators, 
-        numeric comparison is attempted first; if that fails, a lexicographical 
-        string comparison is performed.
+    * = and != ignore letter case in every script (Unicode case folding 
+        and normalization: 'straße' = 'STRASSE', and a precomposed 'é' 
+        equals 'e' plus a combining accent). Column names given to 
+        -c and --filter match the same way.
+    * When the filter value is a number, <, >, <=, >= compare numbers 
+        (integers exactly, so large IDs work) and rows whose cell is not a 
+        number are left out. Otherwise the comparison is by text.
+    * The first operator in the filter splits it, so later operator 
+        characters belong to the value: 'Expr=a>=b'. Use != for 
+        'not equal' (<> is rejected).
     * Allows you to quickly drill down to the data you need.
 
 * Unix-Friendly Output:
@@ -139,6 +160,7 @@ pub struct Args {
     pub list: bool,
 
     /// Filter the list based on COLUMN<OP>VALUE (e.g., "Age>=30", "City!=London").
+    /// = and != ignore case in any script; a numeric VALUE compares numbers only.
     /// OP can be =, !=, >, <, >=, <=. Can be repeated for multiple AND conditions.
     /// Used with --list.
     #[clap(long, value_parser = parse_filter_arg, requires = "list", num_args = 0..)]
@@ -223,10 +245,35 @@ mod tests {
     #[test]
     fn test_parse_filter_arg_invalid_ops_or_format() {
         assert!(parse_filter_arg("ColVal").is_err());
-        assert!(parse_filter_arg("Col<>Val").is_err());
+        assert!(parse_filter_arg("Col<>Val")
+            .unwrap_err()
+            .contains("use != for 'not equal'"));
         let r = parse_filter_arg("Col><Val").unwrap();
         assert_eq!(r.operator, Operator::Gt);
         assert_eq!(r.value, "<Val");
+    }
+
+    #[test]
+    fn test_parse_filter_arg_takes_the_first_operator() {
+        let r = parse_filter_arg("Expr=a>=b").unwrap();
+        assert_eq!(
+            (r.column.as_str(), r.operator, r.value.as_str()),
+            ("Expr", Operator::Eq, "a>=b")
+        );
+        let r = parse_filter_arg("Note!=x!=y").unwrap();
+        assert_eq!((r.operator, r.value.as_str()), (Operator::NotEq, "x!=y"));
+        let r = parse_filter_arg("Цена<=100").unwrap();
+        assert_eq!((r.column.as_str(), r.operator), ("Цена", Operator::LtEq));
+    }
+
+    #[test]
+    fn test_parse_filter_arg_lone_bang_is_not_an_operator() {
+        assert!(parse_filter_arg("A!b=1")
+            .unwrap_err()
+            .contains("is malformed"));
+        assert!(parse_filter_arg("A!b")
+            .unwrap_err()
+            .contains("missing or unrecognized"));
     }
 
     #[test]
