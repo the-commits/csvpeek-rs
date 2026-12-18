@@ -1,31 +1,43 @@
-use csv::StringRecord;
-use rand::seq::IndexedRandom;
+use rand::seq::IteratorRandom;
+use rand::Rng;
 
-pub fn select_random(records: &[StringRecord]) -> Option<&StringRecord> {
-    let mut rng = rand::rng();
-    records.choose(&mut rng)
+/// Picks one item uniformly at random in a single pass (reservoir sampling),
+/// so memory stays constant however many items the iterator yields.
+pub fn select_random<T, I, R>(items: I, rng: &mut R) -> Option<T>
+where
+    I: IntoIterator<Item = T>,
+    R: Rng + ?Sized,
+{
+    items.into_iter().choose(rng)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use csv::StringRecord;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
 
     #[test]
     fn test_select_random_from_empty() {
-        let empty: Vec<StringRecord> = vec![];
-        assert!(select_random(&empty).is_none());
+        let mut rng = StdRng::seed_from_u64(1);
+        assert!(select_random(Vec::<u8>::new(), &mut rng).is_none());
     }
 
     #[test]
-    fn test_select_random_returns_valid_record() {
-        let records = vec![
-            StringRecord::from(vec!["A", "1"]),
-            StringRecord::from(vec!["B", "2"]),
-        ];
-        let picked = select_random(&records);
-        assert!(picked.is_some());
-        let picked = picked.unwrap();
-        assert!(picked.get(0) == Some("A") || picked.get(0) == Some("B"));
+    fn test_select_random_returns_an_item() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let picked = select_random(vec!["A", "B"], &mut rng).unwrap();
+        assert!(picked == "A" || picked == "B");
+    }
+
+    #[test]
+    fn test_select_random_reaches_every_item_from_a_lazy_iterator() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut seen = [false; 5];
+        for _ in 0..200 {
+            let picked = select_random((0..5).filter(|_| true), &mut rng).unwrap();
+            seen[picked] = true;
+        }
+        assert!(seen.iter().all(|s| *s));
     }
 }
