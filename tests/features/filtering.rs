@@ -173,16 +173,18 @@ fn order(a: Num, b: Num) -> Option<std::cmp::Ordering> {
     }
 }
 
-/// The filter rules, stated independently of the implementation.
+/// The filter rules, stated independently of the implementation: a numeric
+/// value orders numbers only; a text value orders by case-folded text.
 fn reference(cell: &str, op: &str, value: &str) -> bool {
-    let equal = caseless::default_caseless_match_str(cell, value);
     let ordering = match number(value) {
         Some(wanted) => number(cell).and_then(|have| order(have, wanted)),
-        None => Some(cell.cmp(value)),
+        None => {
+            Some(caseless::default_case_fold_str(cell).cmp(&caseless::default_case_fold_str(value)))
+        }
     };
     match op {
-        "=" => equal,
-        "!=" => !equal,
+        "=" => ordering.is_some_and(|o| o.is_eq()),
+        "!=" => !ordering.is_some_and(|o| o.is_eq()),
         "<" => ordering.is_some_and(|o| o.is_lt()),
         ">" => ordering.is_some_and(|o| o.is_gt()),
         "<=" => ordering.is_some_and(|o| o.is_le()),
@@ -222,4 +224,64 @@ fn filter_without_operator_or_column_is_a_usage_error() {
             .code(2)
             .stderr(predicate::str::contains("Invalid filter"));
     }
+}
+
+/// Rows (by Id) that pass `--filter V{op}{value}`.
+fn passing(csv: &str, op: &str, value: &str) -> std::collections::BTreeSet<usize> {
+    let filter = format!("V{op}{value}");
+    let got = list_raw(csv, &["-c", "Id", "--filter", &filter]).success();
+    String::from_utf8(got.get_output().stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|id| id.parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn operators_are_mutually_consistent_for_every_value_and_cell() {
+    // Properties that hold whatever the comparison rules are:
+    // `=` is exactly `<=` and `>=`, `!=` is exactly not `=`, `<` and `>` never overlap.
+    let mut csv = String::from("V,Id\n");
+    for (id, cell) in CELLS.iter().enumerate() {
+        csv.push_str(&format!("{cell},{id}\n"));
+    }
+    let all: std::collections::BTreeSet<usize> = (0..CELLS.len()).collect();
+    let mut runs = 0;
+    for value in VALUES.iter().chain(["1990.0", "BANANA", "Привет"].iter()) {
+        let [eq, ne, lt, gt, le, ge] =
+            ["=", "!=", "<", ">", "<=", ">="].map(|op| passing(&csv, op, value));
+        let le_and_ge: std::collections::BTreeSet<usize> = le.intersection(&ge).copied().collect();
+        assert_eq!(eq, le_and_ge, "'=' vs '<=' and '>=' for {value}");
+        assert_eq!(
+            ne,
+            all.difference(&eq).copied().collect(),
+            "'!=' vs not '=' for {value}"
+        );
+        assert!(lt.is_disjoint(&gt), "'<' and '>' overlap for {value}");
+        assert!(
+            lt.is_disjoint(&eq) && gt.is_disjoint(&eq),
+            "strict vs '=' for {value}"
+        );
+        runs += 1;
+    }
+    assert_eq!(runs, VALUES.len() + 3);
+}
+
+#[test]
+fn numeric_equality_ignores_number_formatting() {
+    let csv = "V,Id\n1990,0\n1990.0,1\n+1990,2\n1991,3\n";
+    list_raw(csv, &["-c", "Id", "--filter", "V=1990"])
+        .success()
+        .stdout("0\n1\n2\n");
+}
+
+#[test]
+fn text_ordering_ignores_letter_case_in_any_script() {
+    let csv = "V,Id\nBanana,0\napple,1\nСТРАСТЬ,2\nстрах,3\n";
+    list_raw(csv, &["-c", "Id", "--filter", "V>=banana"])
+        .success()
+        .stdout("0\n2\n3\n");
+    list_raw(csv, &["-c", "Id", "--filter", "V<страсть"])
+        .success()
+        .stdout("0\n1\n");
 }

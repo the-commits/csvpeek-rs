@@ -2,6 +2,8 @@
 //! D145): NFD, full case folding, NFD. "straße" matches "STRASSE", "ς" matches
 //! "Σ", and a precomposed "é" matches "e" + U+0301.
 
+use std::cmp::Ordering;
+
 use caseless::Caseless;
 use unicode_normalization::UnicodeNormalization;
 
@@ -14,13 +16,21 @@ pub fn fold(s: &str) -> String {
     canonical(s).collect()
 }
 
-/// True when `text` matches `folded`, which must come from [`fold`].
-/// Does not allocate; plain ASCII takes a fast path.
-pub fn caseless_eq(text: &str, folded: &str) -> bool {
+/// Orders `text` against `folded` (which must come from [`fold`]) by their
+/// canonical caseless forms. Does not allocate; plain ASCII takes a fast path.
+pub fn caseless_cmp(text: &str, folded: &str) -> Ordering {
     if text.is_ascii() && folded.is_ascii() {
-        return text.eq_ignore_ascii_case(folded);
+        return text
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(folded.bytes());
     }
-    canonical(text).eq(folded.chars())
+    canonical(text).cmp(folded.chars())
+}
+
+/// True when `text` matches `folded`, which must come from [`fold`].
+pub fn caseless_eq(text: &str, folded: &str) -> bool {
+    caseless_cmp(text, folded).is_eq()
 }
 
 #[cfg(test)]
@@ -42,6 +52,14 @@ mod tests {
         assert!(caseless_eq("Hello", &fold("hELLO")));
         assert!(!caseless_eq("Hello", &fold("Help")));
         assert!(!caseless_eq("мир", &fold("мира")));
+    }
+
+    #[test]
+    fn caseless_cmp_orders_by_folded_text() {
+        assert_eq!(caseless_cmp("Banana", &fold("apple")), Ordering::Greater);
+        assert_eq!(caseless_cmp("apple", &fold("BANANA")), Ordering::Less);
+        assert_eq!(caseless_cmp("СТРАХ", &fold("страсть")), Ordering::Greater);
+        assert_eq!(caseless_cmp("straße", &fold("STRASSE")), Ordering::Equal);
     }
 
     #[test]

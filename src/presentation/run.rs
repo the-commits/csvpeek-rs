@@ -6,7 +6,7 @@ use csv::StringRecord;
 
 use crate::application::{self, ValidatedFilter};
 use crate::domain::data::Schema;
-use crate::infrastructure::{self, ReadOptions, RecordIter, Reporter, SkippedRecord, Source};
+use crate::infrastructure::{self, ReadOptions, RecordIter, Reporter, SkipKind, Skipped, Source};
 use crate::presentation::output::push_fields;
 use crate::presentation::Args;
 
@@ -50,36 +50,54 @@ pub fn run(
     let validated = application::validate_filters(&schema, filters)?;
     let source_name = application::format_source_name(&args.directory, &args.data_file);
 
-    let mut skipped = 0usize;
-    let records = report_skipped(source.records, err, &mut skipped);
+    let mut skips = Skips::default();
+    let records = report_skipped(source.records, err, &mut skips);
     if args.list {
         list(args, records, &columns, &validated, &source_name, out)?;
     } else {
         random(args, records, &columns, &source_name, out)?;
     }
-    if skipped > 0 {
-        writeln!(
-            err,
-            "Error: {skipped} malformed record(s) skipped; the output is incomplete."
-        )?;
-        return Ok(1);
+    for (count, what) in [
+        (skips.files, "unreadable file(s)"),
+        (skips.records, "malformed record(s)"),
+    ] {
+        if count > 0 {
+            writeln!(
+                err,
+                "Error: {count} {what} skipped; the output is incomplete."
+            )?;
+        }
     }
-    Ok(0)
+    Ok(if skips.files + skips.records > 0 {
+        1
+    } else {
+        0
+    })
+}
+
+/// How much input was skipped, by kind.
+#[derive(Default)]
+struct Skips {
+    files: usize,
+    records: usize,
 }
 
 type Records<'a> = Box<dyn Iterator<Item = Result<StringRecord>> + 'a>;
 
-/// Removes skipped records from the stream, warning about each on `err` and
-/// counting them. Any other error passes through and stops the run.
+/// Removes skipped input from the stream, warning about each item on `err` and
+/// counting it. Any other error passes through and stops the run.
 fn report_skipped<'a>(
     records: RecordIter,
     err: &'a mut dyn Write,
-    skipped: &'a mut usize,
+    skips: &'a mut Skips,
 ) -> Records<'a> {
     Box::new(records.filter_map(move |record| match record {
-        Err(e) => match e.downcast::<SkippedRecord>() {
+        Err(e) => match e.downcast::<Skipped>() {
             Ok(skip) => {
-                *skipped += 1;
+                match skip.kind {
+                    SkipKind::File => skips.files += 1,
+                    SkipKind::Record => skips.records += 1,
+                }
                 let _ = writeln!(err, "Warning: {skip}");
                 None
             }
@@ -384,8 +402,31 @@ mod tests {
 
     #[test]
     fn failed_skip_summary_is_passed_up() {
-        let result = run_failing(&["--list"], "A\n1\n2,3\n", false, "record(s) skipped");
+        let result = run_failing(&["--list"], "A\n1\n2,3\n", false, "malformed record(s)");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn unreadable_directory_file_is_counted_and_exits_1() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.csv"), "A\n1\n").unwrap();
+        let locked = dir.path().join("b.csv");
+        std::fs::write(&locked, "A\n2\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let path = dir.path().to_str().unwrap();
+        let args = Args::try_parse_from(["csvpeek-rs", "-d", path, "--list", "--raw"]).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&args, Box::new(io::empty()), false, &mut out, &mut err).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(out, b"1\n");
+        assert!(
+            err.ends_with("Error: 1 unreadable file(s) skipped; the output is incomplete.\n"),
+            "{err}"
+        );
+        let failed = run_failing(&["-d", path, "--list"], "", false, "unreadable file(s)");
+        assert!(failed.is_err());
     }
 
     #[test]

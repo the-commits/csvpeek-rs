@@ -112,16 +112,42 @@ fn round_trip(label: &str, cells: Vec<String>) {
 
 #[test]
 fn every_single_byte_encoding_round_trips_its_whole_upper_half() {
+    let mut runs = 0;
     for label in SINGLE_BYTE {
         round_trip(label, upper_half(encoding(label)));
+        runs += 1;
     }
+    assert_eq!(runs, SINGLE_BYTE.len());
+}
+
+/// The fixture lists must name every WHATWG encoding except `replacement`,
+/// which only exists to reject dangerous labels.
+#[test]
+fn the_fixture_covers_every_whatwg_encoding() {
+    let utf: [&str; 3] = ["utf-8", "utf-16le", "utf-16be"];
+    let names: std::collections::BTreeSet<&str> = SINGLE_BYTE
+        .iter()
+        .chain(MULTI_BYTE)
+        .chain(utf.iter())
+        .map(|label| encoding(label).name())
+        .collect();
+    assert_eq!(
+        names.len(),
+        SINGLE_BYTE.len() + MULTI_BYTE.len() + utf.len(),
+        "duplicate label"
+    );
+    assert_eq!(names.len(), 39, "{names:?}");
+    assert!(!names.contains("replacement"));
 }
 
 #[test]
 fn every_multibyte_encoding_round_trips_the_words_it_can_encode() {
+    let mut runs = 0;
     for label in MULTI_BYTE {
         round_trip(label, encodable_words(encoding(label)));
+        runs += 1;
     }
+    assert_eq!(runs, MULTI_BYTE.len());
 }
 
 fn utf16(text: &str, big_endian: bool, bom: bool) -> Vec<u8> {
@@ -164,14 +190,17 @@ fn run_raw(bytes: &[u8], extra: &[&str]) -> assert_cmd::assert::Assert {
 #[test]
 fn utf16_round_trips_every_script_with_and_without_bom() {
     let (csv, expected) = all_words_csv();
+    let mut runs = 0;
     for (big_endian, label) in [(false, "UTF-16LE"), (true, "UTF-16BE")] {
-        run_raw(&utf16(&csv, big_endian, true), &[])
-            .success()
-            .stdout(expected.clone());
-        run_raw(&utf16(&csv, big_endian, false), &["--encoding", label])
-            .success()
-            .stdout(expected.clone());
+        for bom in [true, false] {
+            let extra: &[&str] = if bom { &[] } else { &["--encoding", label] };
+            run_raw(&utf16(&csv, big_endian, bom), extra)
+                .success()
+                .stdout(expected.clone());
+            runs += 1;
+        }
     }
+    assert_eq!(runs, 4);
 }
 
 #[test]

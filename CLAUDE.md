@@ -42,7 +42,7 @@ Binary-only crate (no `lib.rs`) with DDD layers:
 - `infrastructure/`: streaming input.
   - A `Source` is headers plus a lazy `RecordIter`. All input is `Box<dyn Read>`, decoded by `encoding_rs_io` (BOM sniffing, or `--encoding`), parsed with `csv::Trim::All` as `ByteRecord`s and converted lossily to UTF-8.
   - Directory mode reads only the header rows up front. It picks the headers shared by most files (a tie goes to the file that sorts first) unless `-m` is given, then streams records from the matching files.
-  - A record with the wrong field count comes out as a `SkippedRecord` error; every other error is fatal.
+  - A record with the wrong field count, or a directory file that cannot be read, comes out as a `Skipped` error (kind `Record` or `File`) in the record stream; every other error is fatal. Fields are trimmed, even inside quotes.
   - Progress and warnings go to the injected writers of a `Reporter`.
 - `application/`: use cases. These resolve columns, validate filters, apply `matches_all` (AND) and pick a random row.
 - `presentation/`:
@@ -57,12 +57,13 @@ Behaviour that spans files:
 - Memory grows with the output, not the input. Raw mode writes each match as it is found. Numbered mode buffers only the matched lines, because the count is printed first.
 - Exit codes:
   - 0: success, including when stdout is closed early (`| head`).
-  - 1: an error, or malformed records were skipped (each gets a warning, then a summary on stderr).
+  - 1: an error, or input was skipped: malformed records or unreadable directory files. Each gets a warning, then one summary line per kind on stderr.
   - 2: usage error from clap.
 - `--raw` silences only informational stdout lines. Warnings and errors always go to stderr.
 - Filters:
-  - `=` and `!=` are caseless in any script.
-  - When the filter value is numeric, `< > <= >=` only pass numeric cells. Otherwise they compare as text.
+  - Every operator derives from one comparison, so `=` is exactly `<=` and `>=`, and `!=` is exactly not `=`.
+  - A numeric filter value compares numbers (`1990.0 = 1990`); a non-numeric cell passes only `!=`.
+  - A text filter value compares caselessly in any script, for ordering too.
 - Input precedence: `-d` or `-f`, which conflict with each other; `-f -` means stdin. Otherwise piped stdin is read, or, when stdin is a terminal, help is printed and the exit code is 1.
 
 ## Tests

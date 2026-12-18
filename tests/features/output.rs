@@ -153,7 +153,8 @@ fn stdin_with_unicode_round_trips() {
 // ---------------------------------------------------------------------------
 // Matrix: every kind of field content x every output mode.
 
-const FIELDS: [(&str, &str); 7] = [
+const FIELDS: [(&str, &str); 8] = [
+    ("padded", "  padded  "),
     ("plain", "abc"),
     ("tab", "a\tb"),
     ("newline", "a\nb"),
@@ -163,8 +164,11 @@ const FIELDS: [(&str, &str); 7] = [
     ("emoji", "🎵👍🏽"),
 ];
 
+/// What a field shows as: surrounding whitespace is trimmed, even inside quotes
+/// (`csv::Trim::All`, a deliberate choice), then tab, newline and CR are escaped.
 fn escaped(value: &str) -> String {
     value
+        .trim()
         .replace('\t', "\\t")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
@@ -212,6 +216,18 @@ fn every_field_kind_in_every_output_mode() {
         }
     }
     assert_eq!(runs, FIELDS.len() * 4);
+}
+
+#[test]
+fn whitespace_around_fields_is_trimmed_even_inside_quotes() {
+    let dir = tempdir().unwrap();
+    write(dir.path(), "f.csv", "A,B\n  bare  ,\"  quoted  \"\n");
+    bin()
+        .current_dir(dir.path())
+        .args(["-f", "f.csv", "-c", "A,B", "--list", "--raw"])
+        .assert()
+        .success()
+        .stdout("bare\tquoted\n");
 }
 
 #[test]

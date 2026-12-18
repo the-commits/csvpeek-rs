@@ -79,7 +79,7 @@ pub struct FilterCondition {
     pub column: String,
     pub operator: Operator,
     pub value: String,
-    /// The value's canonical caseless form, used by `=` and `!=`.
+    /// The value's canonical caseless form, used for text comparisons.
     folded: String,
     /// The value as a number, when it is one; ordering then needs a numeric cell.
     number: Option<Number>,
@@ -98,28 +98,26 @@ impl FilterCondition {
         }
     }
 
+    /// Every operator derives from one comparison, so `=` is exactly `<=` and
+    /// `>=`, and `!=` is exactly "not `=`".
     pub fn matches(&self, record: &StringRecord, column_index: usize) -> bool {
         let Some(cell) = record.get(column_index) else {
             return false;
         };
-        let ordering = match self.operator {
-            Operator::Eq | Operator::NotEq => Some(if text::caseless_eq(cell, &self.folded) {
-                Ordering::Equal
-            } else {
-                Ordering::Less
-            }),
-            _ => self.compare(cell),
-        };
-        ordering.is_some_and(|o| self.operator.accepts(o))
+        let ordering = self.compare(cell);
+        match self.operator {
+            Operator::NotEq => ordering != Some(Ordering::Equal),
+            op => ordering.is_some_and(|o| op.accepts(o)),
+        }
     }
 
-    /// Orders a cell against the filter value. A numeric filter value needs a
-    /// numeric cell (`None` otherwise, so text like "N/A" never passes `>=1990`);
-    /// a text filter value compares as text.
+    /// Orders a cell against the filter value. A numeric filter value compares
+    /// numbers and has no ordering with a non-numeric cell (`None`), so text like
+    /// "N/A" never passes `>=1990` or `=1990`. A text value compares caselessly.
     fn compare(&self, cell: &str) -> Option<Ordering> {
         match self.number {
             Some(wanted) => Number::parse(cell)?.compare(wanted),
-            None => Some(cell.cmp(self.value.as_str())),
+            None => Some(text::caseless_cmp(cell, &self.folded)),
         }
     }
 }
@@ -257,6 +255,15 @@ mod tests {
         assert!(cond(Operator::Eq, "ПРИВЕТ").matches(&rec("привет"), 0));
         assert!(cond(Operator::Eq, "STRASSE").matches(&rec("straße"), 0));
         assert!(!cond(Operator::NotEq, "ÅSA").matches(&rec("åsa"), 0));
+    }
+
+    #[test]
+    fn test_operators_agree_with_each_other() {
+        let rec = |v: &str| StringRecord::from(vec![v.to_string()]);
+        assert!(cond(Operator::Eq, "1990").matches(&rec("1990.0"), 0));
+        assert!(cond(Operator::GtEq, "banana").matches(&rec("Banana"), 0));
+        assert!(cond(Operator::NotEq, "1990").matches(&rec("N/A"), 0));
+        assert!(!cond(Operator::Eq, "1990").matches(&rec("N/A"), 0));
     }
 
     #[test]
