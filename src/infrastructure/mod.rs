@@ -29,18 +29,44 @@ pub struct ReadOptions {
     pub encoding: Option<&'static Encoding>,
 }
 
-/// A record that could not be used and was skipped. Carried inside the record
+/// What was skipped: one malformed record, or a whole file that could not be read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SkipKind {
+    Record,
+    File,
+}
+
+/// Input that could not be used and was skipped. Carried inside the record
 /// stream's error so the caller can warn, count it and keep going.
 #[derive(Debug)]
-pub struct SkippedRecord(pub String);
+pub struct Skipped {
+    pub kind: SkipKind,
+    pub message: String,
+}
 
-impl fmt::Display for SkippedRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl Skipped {
+    fn error(kind: SkipKind, message: String) -> anyhow::Error {
+        anyhow::Error::new(Skipped { kind, message })
+    }
+
+    fn unreadable_file(path: &Path, cause: &anyhow::Error) -> anyhow::Error {
+        Skipped::error(
+            SkipKind::File,
+            format!(
+                "Could not read CSV file '{}': {cause:#}. Skipping.",
+                path.display()
+            ),
+        )
     }
 }
 
-impl std::error::Error for SkippedRecord {}
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Skipped {}
 
 /// Where the loader reports progress (`info`, silenced by `quiet`) and problems
 /// (`warn`, always written: it goes to stderr and never mixes with piped data).
@@ -102,9 +128,12 @@ fn record_error(error: csv::Error, label: &str) -> anyhow::Error {
     } = error.kind()
     {
         let line = pos.as_ref().map_or(0, |p| p.line());
-        return anyhow::Error::new(SkippedRecord(format!(
-            "Skipping malformed record in '{label}' at line {line}: found {len} field(s), expected {expected_len}."
-        )));
+        return Skipped::error(
+            SkipKind::Record,
+            format!(
+                "Skipping malformed record in '{label}' at line {line}: found {len} field(s), expected {expected_len}."
+            ),
+        );
     }
     anyhow::Error::new(error).context(format!("Could not read a record in '{label}'"))
 }
@@ -169,7 +198,7 @@ pub fn chain_records(paths: Vec<PathBuf>, options: ReadOptions) -> RecordIter {
                 csv_reader(Box::new(file), options),
                 path.display().to_string(),
             ),
-            Err(e) => Box::new(std::iter::once(Err(e))),
+            Err(e) => Box::new(std::iter::once(Err(Skipped::unreadable_file(&path, &e)))),
         }
     }))
 }
@@ -223,6 +252,7 @@ pub fn open_directory(
     report.info(format_args!("Main headers: {}", main_headers.join(", ")))?;
 
     let mut matching = Vec::new();
+    let mut unreadable = Vec::new();
     for (path, headers) in scanned {
         report.info(format_args!("Processing file for data: {}", path.display()))?;
         match headers {
@@ -235,17 +265,15 @@ pub fn open_directory(
                 "Warning: Headers in file '{}' do not match main headers. Skipping records from this file.",
                 path.display()
             ))?,
-            Err(e) => report.warn(format_args!(
-                "Warning: Could not read or parse CSV file '{}': {:#}. Skipping.",
-                path.display(),
-                e
-            ))?,
+            // Reported through the record stream, so it counts as lost data.
+            Err(e) => unreadable.push(Skipped::unreadable_file(&path, &e)),
         }
     }
 
+    let lost_files = unreadable.into_iter().map(Err);
     Ok(Source {
         headers: main_headers,
-        records: chain_records(matching, options),
+        records: Box::new(lost_files.chain(chain_records(matching, options))),
     })
 }
 
@@ -362,7 +390,7 @@ mod tests {
         let mut records = from_bytes(b"A\n1\n2,3\n4\n").unwrap().records;
         assert!(records.next().unwrap().is_ok());
         let err = records.next().unwrap().unwrap_err();
-        let skip = err.downcast_ref::<SkippedRecord>().unwrap();
+        let skip = err.downcast_ref::<Skipped>().unwrap();
         assert_eq!(
             skip.to_string(),
             "Skipping malformed record in 'test' at line 3: found 2 field(s), expected 1."
@@ -375,7 +403,7 @@ mod tests {
         let input = crate::test_support::broken_after("Header,Second\n");
         let mut records = source_from_reader(input, "src", AUTO).unwrap().records;
         let err = records.next().unwrap().unwrap_err();
-        assert!(err.downcast_ref::<SkippedRecord>().is_none());
+        assert!(err.downcast_ref::<Skipped>().is_none());
         assert!(format!("{err:#}").contains("Could not read a record in 'src'"));
     }
 
@@ -436,11 +464,22 @@ mod tests {
         let (result, info, warn) = open_dir(dir.path(), None);
         let source = result.unwrap();
         assert_eq!(source.headers, vec!["Ω"]);
-        assert_eq!(collect(source), vec![vec!["α"], vec!["β"]]);
+        let mut records = source.records;
+        // The unreadable file is reported through the stream, so it counts as lost data.
+        let lost = records
+            .next()
+            .unwrap()
+            .unwrap_err()
+            .downcast::<Skipped>()
+            .unwrap();
+        assert_eq!(lost.kind, SkipKind::File);
+        assert!(lost.message.contains("1_locked.csv'"), "{}", lost.message);
+        let rows: Vec<String> = records.map(|r| r.unwrap()[0].to_string()).collect();
+        assert_eq!(rows, ["α", "β"]);
         assert!(info.contains("Main headers: Ω"));
         assert!(info.contains("Processing file for data:"));
         assert!(warn.contains("0_empty.csv' is empty or has no headers"));
-        assert!(warn.contains("1_locked.csv'"));
+        assert!(!warn.contains("1_locked.csv'"));
         assert!(warn.contains("4_other.csv' do not match main headers"));
         assert!(warn.contains("5_other.csv' do not match main headers"));
     }
@@ -492,11 +531,10 @@ mod tests {
         unreadable(dir.path(), "1_locked.csv");
         fs::write(dir.path().join("2_good.csv"), "A\n1\n").unwrap();
         fs::write(dir.path().join("3_other.csv"), "B\n1\n").unwrap();
-        let cases: [(&'static str, Option<&str>); 6] = [
+        let cases: [(&'static str, Option<&str>); 5] = [
             ("Main headers", None),
             ("Processing file", None),
             ("is empty", None),
-            ("Could not read", None),
             ("do not match", None),
             ("Attempting to set", Some("2_good.csv")),
         ];

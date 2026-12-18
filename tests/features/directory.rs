@@ -148,7 +148,8 @@ fn spaces_around_fields_and_column_names_are_ignored() {
 
 // ---------------------------------------------------------------------------
 // Matrix: extension case of the data files x position of a stray file with other
-// headers x --main-header-file choice x a malformed row in the second data file.
+// headers x --main-header-file choice x a malformed row in the second data file x
+// an unreadable file.
 
 #[derive(Clone, Copy, Debug)]
 enum Main {
@@ -164,16 +165,18 @@ fn every_directory_layout_combination() {
         for stray in ["00_stray.csv", "zz_stray.csv"] {
             for main in [Main::Majority, Main::DataFile, Main::StrayFile] {
                 for malformed in [false, true] {
-                    directory_case(ext, stray, main, malformed);
-                    runs += 1;
+                    for locked in [false, true] {
+                        directory_case(ext, stray, main, malformed, locked);
+                        runs += 1;
+                    }
                 }
             }
         }
     }
-    assert_eq!(runs, 3 * 2 * 3 * 2);
+    assert_eq!(runs, 3 * 2 * 3 * 2 * 2);
 }
 
-fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool) {
+fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool, locked: bool) {
     let dir = tempdir().unwrap();
     let (d1, d2) = (format!("d1.{ext}"), format!("d2.{ext}"));
     write(dir.path(), &d1, "A,B\nα,1\nβ,2\n");
@@ -184,6 +187,12 @@ fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool) {
     };
     write(dir.path(), &d2, body);
     write(dir.path(), stray, "Z\nz\n");
+    if locked {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join("c_locked.csv");
+        std::fs::write(&path, "A,B\nlost,0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
 
     let mut cmd = bin();
     cmd.current_dir(dir.path())
@@ -198,29 +207,47 @@ fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool) {
         String::from_utf8(out.stdout).unwrap(),
         String::from_utf8(out.stderr).unwrap(),
     );
-    let at = format!("{ext}/{stray}/{main:?}/malformed={malformed}");
+    let at = format!("{ext}/{stray}/{main:?}/malformed={malformed}/locked={locked}");
+    let lost_file = if locked {
+        "Warning: Could not read CSV file './c_locked.csv': Could not open './c_locked.csv': \
+         Permission denied (os error 13). Skipping.\n"
+    } else {
+        ""
+    };
+    let files_summary = if locked {
+        "Error: 1 unreadable file(s) skipped; the output is incomplete.\n"
+    } else {
+        ""
+    };
     let skipped = |name: &str| {
         format!("Warning: Headers in file './{name}' do not match main headers. Skipping records from this file.\n")
     };
 
+    // Order on stderr: header mismatches found while scanning, then each skipped
+    // file and record as the stream reaches it, then one summary line per kind.
     if let Main::StrayFile = main {
         assert_eq!(stdout, "z\n", "{at}");
-        assert_eq!(stderr, format!("{}{}", skipped(&d1), skipped(&d2)), "{at}");
-        assert_eq!(out.status.code(), Some(0), "{at}");
+        let expected = format!("{}{}{lost_file}{files_summary}", skipped(&d1), skipped(&d2));
+        assert_eq!(stderr, expected, "{at}");
+        assert_eq!(out.status.code(), Some(if locked { 1 } else { 0 }), "{at}");
         return;
     }
     assert_eq!(stdout, "α\nβ\nγ\nδ\n", "{at}");
     let mut expected = skipped(stray);
+    expected.push_str(lost_file);
     if malformed {
         expected.push_str(&format!(
-            "Warning: Skipping malformed record in './{d2}' at line 3: found 3 field(s), expected 2.\n\
-             Error: 1 malformed record(s) skipped; the output is incomplete.\n"
+            "Warning: Skipping malformed record in './{d2}' at line 3: found 3 field(s), expected 2.\n"
         ));
+    }
+    expected.push_str(files_summary);
+    if malformed {
+        expected.push_str("Error: 1 malformed record(s) skipped; the output is incomplete.\n");
     }
     assert_eq!(stderr, expected, "{at}");
     assert_eq!(
         out.status.code(),
-        Some(if malformed { 1 } else { 0 }),
+        Some(if malformed || locked { 1 } else { 0 }),
         "{at}"
     );
 }
