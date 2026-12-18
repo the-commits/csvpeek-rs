@@ -1,4 +1,16 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+
+/// A reader that serves `head` and then fails, like a disk that goes away
+/// mid-file. Lets a test reach the non-recoverable read error path.
+pub fn broken_after(head: &'static str) -> Box<dyn Read> {
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk gone"))
+        }
+    }
+    Box::new(io::Cursor::new(head.as_bytes()).chain(Broken))
+}
 
 /// A writer that accepts everything until it is asked to write a chunk that
 /// contains `needle`, and then fails like a closed pipe. Lets a test make one
@@ -57,6 +69,14 @@ fn fail_on_fails_only_on_the_needle() {
     assert!(w.write_all(b"a boom").is_err());
     w.flush().unwrap();
     assert_eq!(w.written, b"fine");
+}
+
+#[test]
+fn broken_after_serves_the_head_then_fails() {
+    let mut r = broken_after("abc");
+    let mut buf = [0u8; 8];
+    assert_eq!(r.read(&mut buf).unwrap(), 3);
+    assert!(r.read(&mut buf).is_err());
 }
 
 #[test]

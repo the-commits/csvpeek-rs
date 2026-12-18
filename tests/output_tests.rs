@@ -43,14 +43,14 @@ fn raw_output_escapes_tabs_and_newlines_inside_fields() {
     write(
         dir.path(),
         "t.csv",
-        "A,B\n\"a\tb\",\"line1\nline2\r\"\n\"中\t文\",\"привет\nмир\"\n",
+        "A,B\n\"a\tb\",\"line1\nline2\rend\"\n\"中\t文\",\"привет\nмир\"\n",
     );
     bin()
         .current_dir(dir.path())
         .args(["-f", "t.csv", "--list", "-c", "A,B", "--raw"])
         .assert()
         .success()
-        .stdout("a\\tb\tline1\\nline2\\r\n中\\t文\tпривет\\nмир\n");
+        .stdout("a\\tb\tline1\\nline2\\rend\n中\\t文\tпривет\\nмир\n");
 }
 
 #[test]

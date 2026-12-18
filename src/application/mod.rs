@@ -16,7 +16,7 @@ pub fn resolve_display_columns(
     let names = if let Some(ref cols) = specified_columns {
         let mut valid = Vec::new();
         for name in cols {
-            if let Some(index) = schema.column_index(name) {
+            if let Some(index) = schema.column_index(name.trim()) {
                 valid.push(schema.headers[index].clone());
             } else {
                 anyhow::bail!(
@@ -139,6 +139,15 @@ mod tests {
         let cols = Some(vec!["年".to_string(), "Город".to_string()]);
         let r = resolve_display_columns(&schema(), &cols).unwrap();
         assert_eq!(r.indices, vec![2, 1]);
+    }
+
+    #[test]
+    fn trims_requested_column_names() {
+        let cols = Some(vec![" Name ".to_string(), "\t年".to_string()]);
+        assert_eq!(
+            resolve_display_columns(&schema(), &cols).unwrap().indices,
+            vec![0, 2]
+        );
     }
 
     #[test]

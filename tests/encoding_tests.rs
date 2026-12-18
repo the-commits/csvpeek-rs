@@ -1,0 +1,232 @@
+//! Every character encoding of the WHATWG Encoding Standard (as implemented by
+//! encoding_rs) is round-tripped through the CLI: a CSV is written in that
+//! encoding, read back with `--encoding`, and must come out as the original text.
+mod common;
+
+use common::{bin, write, SCRIPTS};
+use encoding_rs::Encoding;
+use tempfile::tempdir;
+
+/// Single-byte encodings: the test covers every character of their upper half.
+const SINGLE_BYTE: &[&str] = &[
+    "IBM866",
+    "ISO-8859-2",
+    "ISO-8859-3",
+    "ISO-8859-4",
+    "ISO-8859-5",
+    "ISO-8859-6",
+    "ISO-8859-7",
+    "ISO-8859-8",
+    "ISO-8859-8-I",
+    "ISO-8859-10",
+    "ISO-8859-13",
+    "ISO-8859-14",
+    "ISO-8859-15",
+    "ISO-8859-16",
+    "KOI8-R",
+    "KOI8-U",
+    "macintosh",
+    "windows-874",
+    "windows-1250",
+    "windows-1251",
+    "windows-1252",
+    "windows-1253",
+    "windows-1254",
+    "windows-1255",
+    "windows-1256",
+    "windows-1257",
+    "windows-1258",
+    "x-mac-cyrillic",
+    "x-user-defined",
+];
+
+/// Multibyte legacy encodings: the test covers every fixture word they can encode.
+const MULTI_BYTE: &[&str] = &[
+    "Big5",
+    "EUC-JP",
+    "ISO-2022-JP",
+    "Shift_JIS",
+    "EUC-KR",
+    "GBK",
+    "gb18030",
+];
+
+fn encoding(label: &str) -> &'static Encoding {
+    Encoding::for_label(label.as_bytes()).unwrap_or_else(|| panic!("unknown label {label}"))
+}
+
+/// Characters a CSV cell can hold unchanged: no delimiters, quotes, controls or spaces.
+fn usable(c: char) -> bool {
+    !c.is_control() && !c.is_whitespace() && !matches!(c, ',' | '"' | '\u{FFFD}')
+}
+
+/// Every usable character in the upper half (0x80..=0xFF) of a single-byte encoding.
+fn upper_half(enc: &'static Encoding) -> Vec<String> {
+    let bytes: Vec<u8> = (0x80..=0xFF).collect();
+    let (text, _) = enc.decode_without_bom_handling(&bytes);
+    text.chars()
+        .filter(|c| usable(*c))
+        .map(String::from)
+        .collect()
+}
+
+/// Every fixture word the encoding can represent without loss.
+fn encodable_words(enc: &'static Encoding) -> Vec<String> {
+    SCRIPTS
+        .iter()
+        .map(|(_, word, _)| word.to_string())
+        .filter(|w| !enc.encode(w).2)
+        .collect()
+}
+
+/// Writes `cells` as a two-column CSV in `enc`. The second header is built from
+/// the first cell so column lookup is exercised with non-ASCII names too.
+fn round_trip(label: &str, cells: Vec<String>) {
+    let enc = encoding(label);
+    assert!(
+        cells.iter().any(|c| !c.is_ascii()),
+        "{label}: no non-ASCII sample to test"
+    );
+    let name: String = cells.iter().find(|c| !c.is_ascii()).unwrap().clone();
+    let mut csv = format!("Text,{name}\n");
+    for (i, cell) in cells.iter().enumerate() {
+        csv.push_str(&format!("{cell},{i}\n"));
+    }
+    let (bytes, _, unmappable) = enc.encode(&csv);
+    assert!(!unmappable, "{label}: fixture not encodable");
+
+    let dir = tempdir().unwrap();
+    write(dir.path(), "data.csv", &bytes);
+    let expected: String = cells
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{c}\t{i}\n"))
+        .collect();
+    bin()
+        .current_dir(dir.path())
+        .args(["-f", "data.csv", "--encoding", label, "--list", "--raw"])
+        .args(["-c", &format!("Text,{name}")])
+        .assert()
+        .success()
+        .stdout(expected);
+}
+
+#[test]
+fn every_single_byte_encoding_round_trips_its_whole_upper_half() {
+    for label in SINGLE_BYTE {
+        round_trip(label, upper_half(encoding(label)));
+    }
+}
+
+#[test]
+fn every_multibyte_encoding_round_trips_the_words_it_can_encode() {
+    for label in MULTI_BYTE {
+        round_trip(label, encodable_words(encoding(label)));
+    }
+}
+
+fn utf16(text: &str, big_endian: bool, bom: bool) -> Vec<u8> {
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    if bom {
+        units.insert(0, 0xFEFF);
+    }
+    units
+        .iter()
+        .flat_map(|u| {
+            if big_endian {
+                u.to_be_bytes()
+            } else {
+                u.to_le_bytes()
+            }
+        })
+        .collect()
+}
+
+fn all_words_csv() -> (String, String) {
+    let mut csv = String::from("Word\n");
+    let mut expected = String::new();
+    for (_, word, _) in SCRIPTS {
+        csv.push_str(&format!("{word}\n"));
+        expected.push_str(&format!("{word}\n"));
+    }
+    (csv, expected)
+}
+
+fn run_raw(bytes: &[u8], extra: &[&str]) -> assert_cmd::assert::Assert {
+    let dir = tempdir().unwrap();
+    write(dir.path(), "data.csv", bytes);
+    bin()
+        .current_dir(dir.path())
+        .args(["-f", "data.csv", "--list", "--raw"])
+        .args(extra)
+        .assert()
+}
+
+#[test]
+fn utf16_round_trips_every_script_with_and_without_bom() {
+    let (csv, expected) = all_words_csv();
+    for (big_endian, label) in [(false, "UTF-16LE"), (true, "UTF-16BE")] {
+        run_raw(&utf16(&csv, big_endian, true), &[])
+            .success()
+            .stdout(expected.clone());
+        run_raw(&utf16(&csv, big_endian, false), &["--encoding", label])
+            .success()
+            .stdout(expected.clone());
+    }
+}
+
+#[test]
+fn utf8_round_trips_every_script_with_and_without_bom() {
+    let (csv, expected) = all_words_csv();
+    let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+    with_bom.extend_from_slice(csv.as_bytes());
+    run_raw(&with_bom, &[]).success().stdout(expected.clone());
+    run_raw(csv.as_bytes(), &[])
+        .success()
+        .stdout(expected.clone());
+    run_raw(csv.as_bytes(), &["--encoding", "utf-8"])
+        .success()
+        .stdout(expected);
+}
+
+#[test]
+fn utf8_bom_does_not_end_up_in_the_first_header() {
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice("Название,Год\nМосква,1147\n".as_bytes());
+    run_raw(&bytes, &["-c", "Название"])
+        .success()
+        .stdout("Москва\n");
+}
+
+#[test]
+fn invalid_utf8_is_replaced_instead_of_failing() {
+    // "Jån" in Latin-1, read without --encoding: the row survives with U+FFFD.
+    run_raw(b"Name\nJ\xe5n\nBob\n", &[])
+        .success()
+        .stdout("J\u{FFFD}n\nBob\n");
+}
+
+#[test]
+fn latin1_with_the_right_encoding_is_decoded() {
+    run_raw(b"Name\nJ\xe5n\n", &["--encoding", "latin1"])
+        .success()
+        .stdout("Jån\n");
+}
+
+#[test]
+fn unknown_encoding_label_is_rejected() {
+    run_raw(b"A\n1\n", &["--encoding", "klingon-1"])
+        .code(2)
+        .stderr(predicates::str::contains("Unknown encoding 'klingon-1'"));
+}
+
+#[test]
+fn stdin_honours_the_encoding() {
+    let (bytes, _, _) = encoding("windows-1251").encode("Город\nМосква\n");
+    bin()
+        .args(["--list", "--raw", "--encoding", "windows-1251"])
+        .write_stdin(bytes.into_owned())
+        .assert()
+        .success()
+        .stdout("Москва\n");
+}

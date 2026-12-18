@@ -5,7 +5,19 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+use encoding_rs::Encoding;
+
 use crate::domain::filter::{FilterCondition, Operator};
+
+/// Parses a WHATWG encoding label such as `windows-1251`, `shift_jis` or `utf-16le`.
+pub fn parse_encoding(label: &str) -> Result<&'static Encoding, String> {
+    Encoding::for_label(label.trim().as_bytes()).ok_or_else(|| {
+        format!(
+            "Unknown encoding '{label}'. Use a WHATWG label such as utf-8, utf-16le, \
+             windows-1251, iso-8859-1, shift_jis, euc-kr, gbk or big5."
+        )
+    })
+}
 
 pub fn parse_filter_arg(s: &str) -> Result<FilterCondition, String> {
     let (key_str_full, op, val_str_full) = if let Some((k, v)) = s.split_once("!=") {
@@ -63,10 +75,20 @@ Core Functionalities:
     * Process individual CSV files using the -f <file> flag.
     * Read data directly from stdin by specifying -f - or by piping 
         output from other commands.
-    * Aggregate data from all .csv files within a specified directory 
-        using the -d <directory> flag. `csvpeek-rs` intelligently handles 
-        header matching, merging data from files with identical headers 
-        and warning about those that differ.
+    * Aggregate data from all .csv files (any letter case) within a 
+        directory using the -d <directory> flag. Files whose headers 
+        match the main headers are merged; the main headers are the ones 
+        most files share (ties go to the file that sorts first), or 
+        those of --main-header-file. Other files are skipped with a 
+        warning on stderr.
+    * Any character encoding: a UTF-8 or UTF-16 byte order mark is 
+        detected, other encodings are chosen with --encoding (e.g. 
+        windows-1251, iso-8859-1, shift_jis, euc-kr, gbk, big5). Invalid 
+        bytes are shown as U+FFFD instead of failing the run.
+    * Spaces around fields and header names are ignored.
+    * A malformed record (wrong number of fields) is skipped with a 
+        warning naming its file and line; the remaining records are 
+        still processed, and the exit code is 1 so scripts notice.
     * If no input is specified and stdin is a terminal, `csvpeek-rs` 
         provides helpful usage instructions and exits.
 
@@ -127,9 +149,10 @@ pub struct Args {
     #[clap(long, short = 'f')]
     pub data_file: Option<PathBuf>,
 
-    /// Path to a directory containing CSV files to merge.
-    /// Takes precedence over --data-file if --main-header-file is not also used to clarify source.
-    #[clap(long, short = 'd')]
+    /// Path to a directory whose .csv files (any letter case) are merged.
+    /// Files are combined when their headers match the main headers: those shared
+    /// by most files, or those of --main-header-file. Cannot be used with -f.
+    #[clap(long, short = 'd', conflicts_with = "data_file")]
     pub directory: Option<PathBuf>,
 
     /// Specify a file within the input directory (used with -d/--directory)
@@ -151,6 +174,12 @@ pub struct Args {
     /// Tabs and newlines inside fields are escaped as \t and \n; errors still go to stderr.
     #[clap(long)]
     pub raw: bool,
+
+    /// Character encoding of the input, as a WHATWG label (e.g. windows-1251,
+    /// iso-8859-1, shift_jis, euc-kr, gbk, big5, utf-16le). Default: detect a
+    /// UTF-8 or UTF-16 byte order mark, otherwise UTF-8 with invalid bytes shown as U+FFFD.
+    #[clap(long, value_name = "LABEL", value_parser = parse_encoding)]
+    pub encoding: Option<&'static Encoding>,
 
     /// Display only the header row from the CSV data and exit.
     /// Cannot be used with --list, --filter, --columns, or --raw.
@@ -208,6 +237,15 @@ mod tests {
         assert!(parse_filter_arg(">=Value")
             .unwrap_err()
             .contains("Column name cannot be empty"));
+    }
+
+    #[test]
+    fn test_parse_encoding_accepts_labels_and_rejects_unknown_ones() {
+        assert_eq!(parse_encoding(" Shift_JIS ").unwrap().name(), "Shift_JIS");
+        assert_eq!(parse_encoding("latin1").unwrap().name(), "windows-1252");
+        assert!(parse_encoding("klingon-1")
+            .unwrap_err()
+            .contains("Unknown encoding 'klingon-1'"));
     }
 
     #[test]

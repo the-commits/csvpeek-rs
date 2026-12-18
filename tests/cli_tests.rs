@@ -97,52 +97,59 @@ fn test_directory_input_merges_and_skips() -> Result<(), Box<dyn Error>> {
     writeln!(file_songs2, "Hey Jude,The Beatles,Hey Jude,1968")?;
     file_songs2.flush()?;
 
+    let books_skipped = "Warning: Headers in file './books_data.csv' do not match main headers. Skipping records from this file.";
+
+    // The song headers are shared by two files, so they win over the single books file.
     let mut cmd_list = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd_list.current_dir(dir_path_obj);
-    cmd_list.args(["-d", ".", "--list", "--columns", "Titel,Genre"]);
+    cmd_list.args(["-d", ".", "--list", "--columns", "Låt,År"]);
 
-    cmd_list.assert()
+    cmd_list
+        .assert()
         .success()
         .stdout(
-            predicate::str::contains("Attempting to determine main headers from: ./books_data.csv")
-                .and(predicate::str::contains("Processing file for data: ./books_data.csv"))
-                .and(predicate::str::contains("Processing file for data: ./songs_part1.csv"))
-                .and(predicate::str::contains("Processing file for data: ./songs_part2.csv"))
-                .and(predicate::str::contains("List from directory '.' (displaying column(s): Titel, Genre)"))
-                .and(predicate::str::contains("Number of entries: 1"))
-                .and(predicate::str::contains("1. Moby Dick\tAdventure"))
-                .and(predicate::str::contains("Bohemian Rhapsody").not())
+            predicate::str::contains("Main headers: Låt, Artist, Album, År")
+                .and(predicate::str::contains(
+                    "Processing file for data: ./books_data.csv",
+                ))
+                .and(predicate::str::contains(
+                    "Processing file for data: ./songs_part1.csv",
+                ))
+                .and(predicate::str::contains(
+                    "Processing file for data: ./songs_part2.csv",
+                ))
+                .and(predicate::str::contains(
+                    "List from directory '.' (displaying column(s): Låt, År)",
+                ))
+                .and(predicate::str::contains("Number of entries: 2"))
+                .and(predicate::str::contains("1. Bohemian Rhapsody\t1975"))
+                .and(predicate::str::contains("2. Hey Jude\t1968"))
+                .and(predicate::str::contains("Moby Dick").not()),
         )
-        .stderr(
-            predicate::str::contains("Warning: Headers in file './songs_part1.csv' do not match main headers. Skipping records from this file.")
-                .and(predicate::str::contains("Warning: Headers in file './songs_part2.csv' do not match main headers. Skipping records from this file."))
-
-        );
+        .stderr(predicate::str::contains(books_skipped));
 
     let mut cmd_filter_artist = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd_filter_artist.current_dir(dir_path_obj);
     cmd_filter_artist.args(["-d", ".", "--list", "--filter", "Artist=The Beatles"]);
 
-    cmd_filter_artist.assert()
-        .code(1)
+    cmd_filter_artist
+        .assert()
+        .success()
         .stdout(
-            predicate::str::contains("Attempting to determine main headers from: ./books_data.csv")
-                .and(predicate::str::contains("Processing file for data: ./books_data.csv"))
-                .and(predicate::str::contains("Processing file for data: ./songs_part1.csv"))
-                .and(predicate::str::contains("Processing file for data: ./songs_part2.csv"))
-                .and(predicate::str::contains("List from directory").not())
+            predicate::str::contains("filtered where Artist = 'The Beatles'")
+                .and(predicate::str::contains("Number of entries: 1"))
+                .and(predicate::str::contains("1. Hey Jude")),
         )
-        .stderr(
-            predicate::str::contains("Warning: Headers in file './songs_part1.csv' do not match main headers. Skipping records from this file.")
-                .and(predicate::str::contains("Warning: Headers in file './songs_part2.csv' do not match main headers. Skipping records from this file."))
-                .and(predicate::str::contains("Error: Filter column 'Artist' not found in CSV file headers: [\"Titel\", \"Författare\", \"Genre\"]"))
-        );
+        .stderr(predicate::str::contains(books_skipped));
 
+    // --main-header-file picks the minority schema explicitly.
     let mut cmd_filter_author = Command::cargo_bin(env!("CARGO_PKG_NAME"))?;
     cmd_filter_author.current_dir(dir_path_obj);
     cmd_filter_author.args([
         "-d",
         ".",
+        "-m",
+        "books_data.csv",
         "--list",
         "--filter",
         "Författare=Herman Melville",
@@ -153,10 +160,7 @@ fn test_directory_input_merges_and_skips() -> Result<(), Box<dyn Error>> {
     cmd_filter_author.assert()
         .success()
         .stdout(
-            predicate::str::contains("Attempting to determine main headers from: ./books_data.csv")
-                .and(predicate::str::contains("Processing file for data: ./books_data.csv"))
-                .and(predicate::str::contains("Processing file for data: ./songs_part1.csv"))
-                .and(predicate::str::contains("Processing file for data: ./songs_part2.csv"))
+            predicate::str::contains("Attempting to set main headers from specified file: ./books_data.csv")
                 .and(predicate::str::contains("List from directory '.' (displaying column(s): Titel) filtered where Författare = 'Herman Melville'"))
                 .and(predicate::str::contains("Number of entries: 1"))
                 .and(predicate::str::contains("1. Moby Dick"))
@@ -164,7 +168,7 @@ fn test_directory_input_merges_and_skips() -> Result<(), Box<dyn Error>> {
         .stderr(
              predicate::str::contains("Warning: Headers in file './songs_part1.csv' do not match main headers. Skipping records from this file.")
                 .and(predicate::str::contains("Warning: Headers in file './songs_part2.csv' do not match main headers. Skipping records from this file."))
-                .and(predicate::str::contains("Error: Filter column").not())
+                .and(predicate::str::contains("Error:").not())
         );
     Ok(())
 }

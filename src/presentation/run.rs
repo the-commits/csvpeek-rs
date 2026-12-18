@@ -6,7 +6,7 @@ use csv::StringRecord;
 
 use crate::application::{self, ValidatedFilter};
 use crate::domain::data::Schema;
-use crate::infrastructure::{self, Reporter, Source};
+use crate::infrastructure::{self, ReadOptions, RecordIter, Reporter, SkippedRecord, Source};
 use crate::presentation::output::push_fields;
 use crate::presentation::Args;
 
@@ -20,7 +20,10 @@ pub fn run(
     err: &mut dyn Write,
 ) -> Result<u8> {
     let quiet = args.raw || args.headers;
-    let source = match load_source(args, stdin, stdin_is_terminal, quiet, out, err)? {
+    let options = ReadOptions {
+        encoding: args.encoding,
+    };
+    let source = match load_source(args, options, stdin, stdin_is_terminal, quiet, out, err)? {
         Some(source) => source,
         None => {
             writeln!(out, "{}", Args::command().render_help())?;
@@ -47,23 +50,48 @@ pub fn run(
     let validated = application::validate_filters(&schema, filters)?;
     let source_name = application::format_source_name(&args.directory, &args.data_file);
 
+    let mut skipped = 0usize;
+    let records = report_skipped(source.records, err, &mut skipped);
     if args.list {
-        list(
-            args,
-            source.records,
-            &columns,
-            &validated,
-            &source_name,
-            out,
-        )?;
+        list(args, records, &columns, &validated, &source_name, out)?;
     } else {
-        random(args, source.records, &columns, &source_name, out)?;
+        random(args, records, &columns, &source_name, out)?;
+    }
+    if skipped > 0 {
+        writeln!(
+            err,
+            "Error: {skipped} malformed record(s) skipped; the output is incomplete."
+        )?;
+        return Ok(1);
     }
     Ok(0)
 }
 
+type Records<'a> = Box<dyn Iterator<Item = Result<StringRecord>> + 'a>;
+
+/// Removes skipped records from the stream, warning about each on `err` and
+/// counting them. Any other error passes through and stops the run.
+fn report_skipped<'a>(
+    records: RecordIter,
+    err: &'a mut dyn Write,
+    skipped: &'a mut usize,
+) -> Records<'a> {
+    Box::new(records.filter_map(move |record| match record {
+        Err(e) => match e.downcast::<SkippedRecord>() {
+            Ok(skip) => {
+                *skipped += 1;
+                let _ = writeln!(err, "Warning: {skip}");
+                None
+            }
+            Err(other) => Some(Err(other)),
+        },
+        ok => Some(ok),
+    }))
+}
+
 fn load_source(
     args: &Args,
+    options: ReadOptions,
     stdin: Box<dyn Read>,
     stdin_is_terminal: bool,
     quiet: bool,
@@ -76,20 +104,25 @@ fn load_source(
             warn: err,
             quiet,
         };
-        return infrastructure::open_directory(dir, args.main_header_file.as_deref(), &mut report)
-            .map(Some);
+        return infrastructure::open_directory(
+            dir,
+            args.main_header_file.as_deref(),
+            options,
+            &mut report,
+        )
+        .map(Some);
     }
     if let Some(path) = &args.data_file {
         if path.to_string_lossy() == "-" {
             if !quiet && stdin_is_terminal {
                 writeln!(out, "Reading CSV data from stdin (specified by '-f -')...")?;
             }
-            return infrastructure::source_from_reader(stdin).map(Some);
+            return infrastructure::source_from_reader(stdin, "stdin", options).map(Some);
         }
         if !quiet {
             writeln!(out, "Reading CSV file: {}", path.display())?;
         }
-        return infrastructure::open_file(path).map(Some);
+        return infrastructure::open_file(path, options).map(Some);
     }
     if stdin_is_terminal {
         return Ok(None);
@@ -100,12 +133,12 @@ fn load_source(
             "No input file specified, reading CSV data from piped stdin..."
         )?;
     }
-    infrastructure::source_from_reader(stdin).map(Some)
+    infrastructure::source_from_reader(stdin, "stdin", options).map(Some)
 }
 
 fn list(
     args: &Args,
-    records: infrastructure::RecordIter,
+    records: Records<'_>,
     columns: &application::ResolvedColumns,
     validated: &[ValidatedFilter<'_>],
     source_name: &str,
@@ -164,7 +197,7 @@ fn list(
 
 fn random(
     args: &Args,
-    records: infrastructure::RecordIter,
+    records: Records<'_>,
     columns: &application::ResolvedColumns,
     source_name: &str,
     out: &mut dyn Write,
@@ -320,12 +353,39 @@ mod tests {
     }
 
     #[test]
-    fn malformed_records_are_errors_in_every_mode() {
+    fn malformed_records_are_skipped_with_exit_1_in_every_mode() {
         let bad = "A\n1\n2,3\n";
         for argv in [&["--list"][..], &["--list", "--raw"], &[]] {
-            let (code, _, _) = run_stdin(argv, bad, false);
-            assert!(code.is_err(), "{argv:?}");
+            let (code, out, err) = run_stdin(argv, bad, false);
+            assert_eq!(code.unwrap(), 1, "{argv:?}");
+            assert!(out.contains('1'), "{argv:?}: {out}");
+            assert!(err.contains("Warning: Skipping malformed record in 'stdin' at line 3"));
+            assert!(
+                err.ends_with("Error: 1 malformed record(s) skipped; the output is incomplete.\n")
+            );
         }
+    }
+
+    #[test]
+    fn read_errors_stop_the_run_in_every_mode() {
+        for argv in [&["--list"][..], &["--list", "--raw"], &[]] {
+            let args =
+                Args::try_parse_from(std::iter::once("csvpeek-rs").chain(argv.iter().copied()))
+                    .unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let input = crate::test_support::broken_after("Header,Second\n");
+            let result = run(&args, input, false, &mut out, &mut err);
+            assert!(
+                format!("{:#}", result.unwrap_err()).contains("disk gone"),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_skip_summary_is_passed_up() {
+        let result = run_failing(&["--list"], "A\n1\n2,3\n", false, "record(s) skipped");
+        assert!(result.is_err());
     }
 
     #[test]
