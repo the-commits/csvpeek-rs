@@ -1,6 +1,4 @@
-mod common;
-
-use common::{bin, scripts_csv, write, SCRIPTS};
+use crate::common::{bin, scripts_csv, write, SCRIPTS};
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -150,4 +148,80 @@ fn stdin_with_unicode_round_trips() {
     let expected: String = SCRIPTS.iter().map(|(_, w, _)| format!("{w}\n")).collect();
     cmd.assert().success().stdout(expected);
     let _ = std::io::stdout().flush();
+}
+
+// ---------------------------------------------------------------------------
+// Matrix: every kind of field content x every output mode.
+
+const FIELDS: [(&str, &str); 7] = [
+    ("plain", "abc"),
+    ("tab", "a\tb"),
+    ("newline", "a\nb"),
+    ("carriage return", "a\rb"),
+    ("backslash", "C:\\data\\x"),
+    ("multi-script", "你好 мир γειά"),
+    ("emoji", "🎵👍🏽"),
+];
+
+fn escaped(value: &str) -> String {
+    value
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+#[test]
+fn every_field_kind_in_every_output_mode() {
+    let mut runs = 0;
+    for (kind, value) in FIELDS {
+        let dir = tempdir().unwrap();
+        let quoted = value.replace('"', "\"\"");
+        write(
+            dir.path(),
+            "f.csv",
+            format!("Kind,Value\n{kind},\"{quoted}\"\n"),
+        );
+        let shown = escaped(value);
+        let modes: [(&[&str], String); 4] = [
+            (&["--list", "--raw"], format!("{kind}\t{shown}\n")),
+            (&["--raw"], format!("{kind}\t{shown}\n")),
+            (
+                &["--list"],
+                format!(
+                    "Reading CSV file: f.csv\nList from file 'f.csv' (displaying column(s): Kind, Value)\n\
+                     Number of entries: 1\n1. {kind}\t{shown}\n"
+                ),
+            ),
+            (
+                &[],
+                format!(
+                    "Reading CSV file: f.csv\nRandom entry (from column(s) 'Kind, Value' in file 'f.csv'): {kind}\t{shown}\n"
+                ),
+            ),
+        ];
+        for (args, expected) in modes {
+            bin()
+                .current_dir(dir.path())
+                .args(["-f", "f.csv", "-c", "Kind,Value"])
+                .args(args)
+                .assert()
+                .success()
+                .stdout(expected)
+                .stderr("");
+            runs += 1;
+        }
+    }
+    assert_eq!(runs, FIELDS.len() * 4);
+}
+
+#[test]
+fn headers_with_raw_is_a_usage_error() {
+    let dir = tempdir().unwrap();
+    write(dir.path(), "f.csv", "A\n1\n");
+    bin()
+        .current_dir(dir.path())
+        .args(["-f", "f.csv", "--headers", "--raw"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be used with"));
 }
