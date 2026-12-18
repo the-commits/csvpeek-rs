@@ -1,12 +1,20 @@
+use std::collections::HashMap;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use csv::StringRecord;
+use csv::{ByteRecord, StringRecord};
+use encoding_rs::Encoding;
+use encoding_rs_io::DecodeReaderBytesBuilder;
 
 /// Records are produced lazily, one at a time, so memory does not grow with input size.
 pub type RecordIter = Box<dyn Iterator<Item = Result<StringRecord>>>;
+
+/// Every input is read through one boxed reader type, so each function below has a
+/// single compiled form whatever the input (file, stdin or a test buffer).
+pub type Input = Box<dyn Read>;
 
 /// A CSV input: its header row plus a lazy stream of its data records.
 pub struct Source {
@@ -14,7 +22,28 @@ pub struct Source {
     pub records: RecordIter,
 }
 
-/// Where the loader reports progress (`info`) and problems (`warn`).
+/// How input bytes become text. `None` detects a UTF-8 or UTF-16 byte order mark
+/// and otherwise reads UTF-8, replacing invalid bytes with U+FFFD.
+#[derive(Clone, Copy, Default)]
+pub struct ReadOptions {
+    pub encoding: Option<&'static Encoding>,
+}
+
+/// A record that could not be used and was skipped. Carried inside the record
+/// stream's error so the caller can warn, count it and keep going.
+#[derive(Debug)]
+pub struct SkippedRecord(pub String);
+
+impl fmt::Display for SkippedRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SkippedRecord {}
+
+/// Where the loader reports progress (`info`, silenced by `quiet`) and problems
+/// (`warn`, always written: it goes to stderr and never mixes with piped data).
 pub struct Reporter<'a> {
     pub info: &'a mut dyn Write,
     pub warn: &'a mut dyn Write,
@@ -22,7 +51,7 @@ pub struct Reporter<'a> {
 }
 
 impl Reporter<'_> {
-    fn info(&mut self, msg: std::fmt::Arguments) -> io::Result<()> {
+    fn info(&mut self, msg: fmt::Arguments) -> io::Result<()> {
         if self.quiet {
             return Ok(());
         }
@@ -30,40 +59,74 @@ impl Reporter<'_> {
         self.info.write_all(b"\n")
     }
 
-    fn warn(&mut self, msg: std::fmt::Arguments) -> io::Result<()> {
-        if self.quiet {
-            return Ok(());
-        }
+    fn warn(&mut self, msg: fmt::Arguments) -> io::Result<()> {
         self.warn.write_fmt(msg)?;
         self.warn.write_all(b"\n")
     }
 }
 
-/// Every input is read through one boxed reader type, so each function below has a
-/// single compiled form whatever the input (file, stdin or a test buffer).
-pub type Input = Box<dyn Read>;
+/// Wraps raw input in a streaming decoder that yields UTF-8.
+fn decode(input: Input, options: ReadOptions) -> Input {
+    Box::new(
+        DecodeReaderBytesBuilder::new()
+            .encoding(options.encoding)
+            .bom_override(true)
+            .strip_bom(true)
+            .build(input),
+    )
+}
 
-fn csv_reader(source: Input) -> csv::Reader<Input> {
-    csv::Reader::from_reader(source)
+fn csv_reader(source: Input, options: ReadOptions) -> csv::Reader<Input> {
+    csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_reader(decode(source, options))
+}
+
+fn lossy(record: &ByteRecord) -> Vec<String> {
+    record
+        .iter()
+        .map(|field| String::from_utf8_lossy(field).into_owned())
+        .collect()
 }
 
 fn read_headers(reader: &mut csv::Reader<Input>) -> Result<Vec<String>> {
-    Ok(reader.headers()?.iter().map(String::from).collect())
+    Ok(lossy(reader.byte_headers()?))
+}
+
+/// Turns a record error into a skippable one when only that record is bad.
+fn record_error(error: csv::Error, label: &str) -> anyhow::Error {
+    if let csv::ErrorKind::UnequalLengths {
+        pos,
+        expected_len,
+        len,
+    } = error.kind()
+    {
+        let line = pos.as_ref().map_or(0, |p| p.line());
+        return anyhow::Error::new(SkippedRecord(format!(
+            "Skipping malformed record in '{label}' at line {line}: found {len} field(s), expected {expected_len}."
+        )));
+    }
+    anyhow::Error::new(error).context(format!("Could not read a record in '{label}'"))
+}
+
+/// Streams the records of a reader, decoding each one lossily.
+fn records(reader: csv::Reader<Input>, label: String) -> RecordIter {
+    Box::new(reader.into_byte_records().map(move |r| match r {
+        Ok(record) => Ok(StringRecord::from_byte_record_lossy(record)),
+        Err(e) => Err(record_error(e, &label)),
+    }))
 }
 
 /// Builds a streaming source from any reader. Fails if there is no header row.
-pub fn source_from_reader(input: Input) -> Result<Source> {
-    let mut reader = csv_reader(input);
+pub fn source_from_reader(input: Input, label: &str, options: ReadOptions) -> Result<Source> {
+    let mut reader = csv_reader(input, options);
     let headers = read_headers(&mut reader)?;
     if headers.is_empty() {
         anyhow::bail!("CSV data is missing headers or is empty.");
     }
-    let records = reader
-        .into_records()
-        .map(|r| r.map_err(anyhow::Error::from));
     Ok(Source {
         headers,
-        records: Box::new(records),
+        records: records(reader, label.to_string()),
     })
 }
 
@@ -71,13 +134,19 @@ fn open(path: &Path) -> Result<fs::File> {
     fs::File::open(path).with_context(|| format!("Could not open '{}'", path.display()))
 }
 
-pub fn open_file(path: &Path) -> Result<Source> {
-    source_from_reader(Box::new(open(path)?))
+pub fn open_file(path: &Path, options: ReadOptions) -> Result<Source> {
+    source_from_reader(Box::new(open(path)?), &path.display().to_string(), options)
 }
 
 /// Reads only the header row of a file.
-pub fn file_headers(path: &Path) -> Result<Vec<String>> {
-    read_headers(&mut csv_reader(Box::new(open(path)?)))
+pub fn file_headers(path: &Path, options: ReadOptions) -> Result<Vec<String>> {
+    read_headers(&mut csv_reader(Box::new(open(path)?), options))
+}
+
+/// True for a `.csv` extension in any letter case.
+fn is_csv(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
 }
 
 /// Lists the CSV files of a directory in sorted order.
@@ -86,62 +155,88 @@ pub fn list_csv_files(dir: &Path) -> Result<Vec<PathBuf>> {
         .with_context(|| format!("Could not read directory '{}'", dir.display()))?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "csv"))
+        .filter(|path| path.is_file() && is_csv(path))
         .collect();
     paths.sort();
     Ok(paths)
 }
 
 /// Streams the data records of the given files one file after another.
-pub fn chain_records(paths: Vec<PathBuf>) -> RecordIter {
-    Box::new(paths.into_iter().flat_map(|path| -> RecordIter {
+pub fn chain_records(paths: Vec<PathBuf>, options: ReadOptions) -> RecordIter {
+    Box::new(paths.into_iter().flat_map(move |path| -> RecordIter {
         match open(&path) {
-            Ok(file) => {
-                let context = path.display().to_string();
-                Box::new(csv_reader(Box::new(file)).into_records().map(move |r| {
-                    r.with_context(|| format!("Could not parse a record in '{context}'"))
-                }))
-            }
+            Ok(file) => records(
+                csv_reader(Box::new(file), options),
+                path.display().to_string(),
+            ),
             Err(e) => Box::new(std::iter::once(Err(e))),
         }
     }))
 }
 
+type Scanned = Vec<(PathBuf, Result<Vec<String>>)>;
+
+/// The header row shared by the most files; a tie goes to the file that sorts first.
+pub fn majority_headers(scanned: &Scanned) -> Option<Vec<String>> {
+    let mut groups: HashMap<&Vec<String>, (usize, usize)> = HashMap::new();
+    for (index, (_, headers)) in scanned.iter().enumerate() {
+        if let Some(h) = headers.as_ref().ok().filter(|h| !h.is_empty()) {
+            groups.entry(h).or_insert((0, index)).0 += 1;
+        }
+    }
+    groups
+        .into_iter()
+        .max_by_key(|(_, (count, first))| (*count, std::cmp::Reverse(*first)))
+        .map(|(headers, _)| headers.clone())
+}
+
 /// Opens every CSV file in a directory as one source. Only header rows are read
 /// up front; records of files whose headers match the main headers are streamed.
+/// The main headers come from `main_header_file`, or else are the ones most files share.
 pub fn open_directory(
     dir: &Path,
     main_header_file: Option<&str>,
+    options: ReadOptions,
     report: &mut Reporter,
 ) -> Result<Source> {
     let files = list_csv_files(dir)?;
     if files.is_empty() {
         anyhow::bail!("No CSV files found in directory '{}'.", dir.display());
     }
-    let scanned: Vec<(PathBuf, Result<Vec<String>>)> = files
+    let scanned: Scanned = files
         .into_iter()
         .map(|path| {
-            let headers = file_headers(&path);
+            let headers = file_headers(&path, options);
             (path, headers)
         })
         .collect();
 
     let main_headers = match main_header_file {
         Some(name) => main_headers_from_named(dir, name, &scanned, report)?,
-        None => main_headers_from_first(dir, &scanned, report)?,
+        None => majority_headers(&scanned).with_context(|| {
+            format!(
+                "Could not determine main headers from any suitable file in directory '{}'.",
+                dir.display()
+            )
+        })?,
     };
+    report.info(format_args!("Main headers: {}", main_headers.join(", ")))?;
 
     let mut matching = Vec::new();
     for (path, headers) in scanned {
         report.info(format_args!("Processing file for data: {}", path.display()))?;
         match headers {
             Ok(h) if h == main_headers => matching.push(path),
+            Ok(h) if h.is_empty() => report.warn(format_args!(
+                "Warning: File '{}' is empty or has no headers. Skipping.",
+                path.display()
+            ))?,
             Ok(_) => report.warn(format_args!(
                 "Warning: Headers in file '{}' do not match main headers. Skipping records from this file.",
                 path.display()
             ))?,
             Err(e) => report.warn(format_args!(
-                "Warning: Could not read or parse CSV file '{}' for records: {}. Skipping.",
+                "Warning: Could not read or parse CSV file '{}': {:#}. Skipping.",
                 path.display(),
                 e
             ))?,
@@ -150,14 +245,14 @@ pub fn open_directory(
 
     Ok(Source {
         headers: main_headers,
-        records: chain_records(matching),
+        records: chain_records(matching, options),
     })
 }
 
 fn main_headers_from_named(
     dir: &Path,
     name: &str,
-    scanned: &[(PathBuf, Result<Vec<String>>)],
+    scanned: &Scanned,
     report: &mut Reporter,
 ) -> Result<Vec<String>> {
     let wanted = dir.join(name);
@@ -186,39 +281,14 @@ fn main_headers_from_named(
     }
 }
 
-fn main_headers_from_first(
-    dir: &Path,
-    scanned: &[(PathBuf, Result<Vec<String>>)],
-    report: &mut Reporter,
-) -> Result<Vec<String>> {
-    for (path, headers) in scanned {
-        report.info(format_args!(
-            "Attempting to determine main headers from: {}",
-            path.display()
-        ))?;
-        match headers {
-            Ok(h) if !h.is_empty() => return Ok(h.clone()),
-            Ok(_) => report.warn(format_args!(
-                "Warning: File '{}' has no headers. Trying next file for main headers.",
-                path.display()
-            ))?,
-            Err(e) => report.warn(format_args!(
-                "Warning: Could not read file '{}' to determine main headers: {}. Trying next.",
-                path.display(),
-                e
-            ))?,
-        }
-    }
-    anyhow::bail!(
-        "Could not determine main headers from any suitable file in directory '{}'.",
-        dir.display()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::FailOn;
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
+
+    const AUTO: ReadOptions = ReadOptions { encoding: None };
 
     fn collect(source: Source) -> Vec<Vec<String>> {
         source
@@ -227,49 +297,15 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn source_from_reader_streams_unicode_records() {
-        let s = source_from_reader(Box::new("名前,Город\n李,Москва\n".as_bytes())).unwrap();
-        assert_eq!(s.headers, vec!["名前", "Город"]);
-        assert_eq!(collect(s), vec![vec!["李", "Москва"]]);
+    fn from_bytes(bytes: &'static [u8]) -> Result<Source> {
+        source_from_reader(Box::new(bytes), "test", AUTO)
     }
 
-    #[test]
-    fn source_from_reader_rejects_empty_input() {
-        assert!(source_from_reader(Box::new("".as_bytes())).is_err());
-    }
-
-    #[test]
-    fn source_from_reader_reports_an_unreadable_header() {
-        assert!(source_from_reader(Box::new(&b"\xff\n"[..])).is_err());
-    }
-
-    #[test]
-    fn file_headers_reports_a_missing_file() {
-        assert!(file_headers(Path::new("/nonexistent/x.csv")).is_err());
-    }
-
-    #[test]
-    fn open_directory_reports_a_missing_directory() {
-        assert!(open_dir(Path::new("/nonexistent/dir"), None).0.is_err());
-    }
-
-    #[test]
-    fn mismatched_file_is_rejected_by_header_without_reading_rows() {
-        let dir = tempdir().unwrap();
-        fs::write(dir.path().join("a.csv"), "A\n1\n").unwrap();
-        // Rows after the header are malformed; only the header may be read.
-        fs::write(dir.path().join("b.csv"), "B\n\"unterminated\n").unwrap();
-        let (mut info, mut warn) = (Vec::new(), Vec::new());
-        let mut report = Reporter {
-            info: &mut info,
-            warn: &mut warn,
-            quiet: false,
-        };
-        let s = open_directory(dir.path(), None, &mut report).unwrap();
-        assert_eq!(collect(s), vec![vec!["1"]]);
-        let warn = String::from_utf8(warn).unwrap();
-        assert!(warn.contains("b.csv' do not match main headers"), "{warn}");
+    /// A file that exists but cannot be opened (no read permission).
+    fn unreadable(dir: &Path, name: &str) {
+        let path = dir.join(name);
+        fs::write(&path, "A\n1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     }
 
     fn open_dir(dir: &Path, main: Option<&str>) -> (Result<Source>, String, String) {
@@ -279,12 +315,99 @@ mod tests {
             warn: &mut warn,
             quiet: false,
         };
-        let result = open_directory(dir, main, &mut report);
+        let result = open_directory(dir, main, AUTO, &mut report);
         (
             result,
             String::from_utf8(info).unwrap(),
             String::from_utf8(warn).unwrap(),
         )
+    }
+
+    #[test]
+    fn source_from_reader_streams_trimmed_unicode_records() {
+        let s = from_bytes(" 名前 , Город\n李,  Москва \n".as_bytes()).unwrap();
+        assert_eq!(s.headers, vec!["名前", "Город"]);
+        assert_eq!(collect(s), vec![vec!["李", "Москва"]]);
+    }
+
+    #[test]
+    fn source_from_reader_reports_a_header_read_error() {
+        let input = crate::test_support::broken_after("");
+        assert!(source_from_reader(input, "t", AUTO).is_err());
+    }
+
+    #[test]
+    fn source_from_reader_rejects_empty_input() {
+        assert!(from_bytes(b"").is_err());
+    }
+
+    #[test]
+    fn invalid_utf8_is_decoded_lossily_in_headers_and_records() {
+        let s = from_bytes(b"N\xffme\nJ\xe5n\n").unwrap();
+        assert_eq!(s.headers, vec!["N\u{FFFD}me"]);
+        assert_eq!(collect(s), vec![vec!["J\u{FFFD}n"]]);
+    }
+
+    #[test]
+    fn explicit_encoding_is_applied() {
+        let options = ReadOptions {
+            encoding: Encoding::for_label(b"koi8-r"),
+        };
+        let s = source_from_reader(Box::new(&b"\xe7\xcf\xd2\xcf\xc4\n"[..]), "t", options).unwrap();
+        assert_eq!(s.headers, vec!["Город"]);
+    }
+
+    #[test]
+    fn unequal_record_is_skippable_and_names_its_line() {
+        let mut records = from_bytes(b"A\n1\n2,3\n4\n").unwrap().records;
+        assert!(records.next().unwrap().is_ok());
+        let err = records.next().unwrap().unwrap_err();
+        let skip = err.downcast_ref::<SkippedRecord>().unwrap();
+        assert_eq!(
+            skip.to_string(),
+            "Skipping malformed record in 'test' at line 3: found 2 field(s), expected 1."
+        );
+        assert_eq!(records.next().unwrap().unwrap().get(0), Some("4"));
+    }
+
+    #[test]
+    fn other_record_errors_are_fatal_and_name_the_source() {
+        let input = crate::test_support::broken_after("Header,Second\n");
+        let mut records = source_from_reader(input, "src", AUTO).unwrap().records;
+        let err = records.next().unwrap().unwrap_err();
+        assert!(err.downcast_ref::<SkippedRecord>().is_none());
+        assert!(format!("{err:#}").contains("Could not read a record in 'src'"));
+    }
+
+    #[test]
+    fn file_headers_reports_a_missing_file() {
+        assert!(file_headers(Path::new("/nonexistent/x.csv"), AUTO).is_err());
+    }
+
+    #[test]
+    fn csv_extension_matches_any_case() {
+        assert!(is_csv(Path::new("a.CSV")));
+        assert!(is_csv(Path::new("a.cSv")));
+        assert!(!is_csv(Path::new("a.tsv")));
+        assert!(!is_csv(Path::new("csv")));
+    }
+
+    #[test]
+    fn majority_headers_prefers_the_largest_group_then_the_first_file() {
+        let h =
+            |v: &[&str]| -> Result<Vec<String>> { Ok(v.iter().map(|s| s.to_string()).collect()) };
+        let p = PathBuf::from;
+        let scanned: Scanned = vec![
+            (p("0"), h(&["Note"])),
+            (p("1"), h(&["A"])),
+            (p("2"), Err(anyhow::anyhow!("bad"))),
+            (p("3"), h(&[])),
+            (p("4"), h(&["A"])),
+        ];
+        assert_eq!(majority_headers(&scanned), Some(vec!["A".to_string()]));
+        let tie: Scanned = vec![(p("0"), h(&["X"])), (p("1"), h(&["Y"]))];
+        assert_eq!(majority_headers(&tie), Some(vec!["X".to_string()]));
+        assert_eq!(majority_headers(&vec![(p("0"), h(&[]))]), None);
     }
 
     #[test]
@@ -297,7 +420,37 @@ mod tests {
 
     #[test]
     fn missing_directory_is_an_error() {
-        assert!(list_csv_files(Path::new("/nonexistent/dir")).is_err());
+        assert!(open_dir(Path::new("/nonexistent/dir"), None).0.is_err());
+    }
+
+    #[test]
+    fn directory_reports_every_kind_of_skipped_file() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("0_empty.csv"), "").unwrap();
+        unreadable(dir.path(), "1_locked.csv");
+        fs::write(dir.path().join("2_good.csv"), "Ω\nα\n").unwrap();
+        fs::write(dir.path().join("3_good.csv"), "Ω\nβ\n").unwrap();
+        fs::write(dir.path().join("4_other.csv"), "Z\nz\n").unwrap();
+        // Mismatched rows are never read, so a broken body cannot fail the run.
+        fs::write(dir.path().join("5_other.csv"), "Q\n\"unterminated\n").unwrap();
+        let (result, info, warn) = open_dir(dir.path(), None);
+        let source = result.unwrap();
+        assert_eq!(source.headers, vec!["Ω"]);
+        assert_eq!(collect(source), vec![vec!["α"], vec!["β"]]);
+        assert!(info.contains("Main headers: Ω"));
+        assert!(info.contains("Processing file for data:"));
+        assert!(warn.contains("0_empty.csv' is empty or has no headers"));
+        assert!(warn.contains("1_locked.csv'"));
+        assert!(warn.contains("4_other.csv' do not match main headers"));
+        assert!(warn.contains("5_other.csv' do not match main headers"));
+    }
+
+    #[test]
+    fn directory_with_only_unusable_files_is_an_error() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("empty.csv"), "").unwrap();
+        let err = open_dir(dir.path(), None).0.err().unwrap();
+        assert!(err.to_string().contains("Could not determine main headers"));
     }
 
     #[test]
@@ -318,68 +471,33 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.csv"), "A\n1\n").unwrap();
         fs::write(dir.path().join("empty.csv"), "").unwrap();
-        fs::write(dir.path().join("bad.csv"), b"\xff\n").unwrap();
+        unreadable(dir.path(), "locked.csv");
         let message = |name| format!("{:#}", open_dir(dir.path(), Some(name)).0.err().unwrap());
         assert!(message("missing.csv").contains("not found or is not a .csv file"));
         assert!(message("empty.csv").contains("is empty or has no headers"));
-        assert!(message("bad.csv").contains("Failed to load headers"));
-    }
-
-    #[test]
-    fn first_usable_file_sets_the_headers_and_bad_files_are_reported() {
-        let dir = tempdir().unwrap();
-        fs::write(dir.path().join("0_empty.csv"), "").unwrap();
-        fs::write(dir.path().join("1_bad.csv"), b"\xff\n").unwrap();
-        fs::write(dir.path().join("2_good.csv"), "Ω\nα\n").unwrap();
-        let (result, info, warn) = open_dir(dir.path(), None);
-        let source = result.unwrap();
-        assert_eq!(source.headers, vec!["Ω"]);
-        assert_eq!(collect(source), vec![vec!["α"]]);
-        assert!(info.contains("Attempting to determine main headers from:"));
-        assert!(warn.contains("0_empty.csv' has no headers"));
-        assert!(warn.contains("Could not read file"));
-        assert!(warn.contains("1_bad.csv' for records"));
-    }
-
-    #[test]
-    fn directory_with_only_unusable_files_is_an_error() {
-        let dir = tempdir().unwrap();
-        fs::write(dir.path().join("empty.csv"), "").unwrap();
-        let err = open_dir(dir.path(), None).0.err().unwrap();
-        assert!(err.to_string().contains("Could not determine main headers"));
+        assert!(message("locked.csv").contains("Failed to load headers"));
     }
 
     #[test]
     fn chain_records_reports_a_file_that_vanished() {
-        let mut records = chain_records(vec![PathBuf::from("/nonexistent/gone.csv")]);
+        let mut records = chain_records(vec![PathBuf::from("/nonexistent/gone.csv")], AUTO);
         assert!(format!("{:#}", records.next().unwrap().unwrap_err()).contains("Could not open"));
         assert!(records.next().is_none());
     }
 
     #[test]
-    fn chain_records_names_the_file_of_a_malformed_record() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("x.csv");
-        fs::write(&path, "A\n1,2\n").unwrap();
-        let err = chain_records(vec![path]).next().unwrap().unwrap_err();
-        assert!(format!("{err:#}").contains("Could not parse a record in"));
-    }
-
-    #[test]
     fn every_report_line_passes_write_errors_up() {
-        use crate::test_support::FailOn;
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("0_empty.csv"), "").unwrap();
-        fs::write(dir.path().join("1_bad.csv"), b"\xff\n").unwrap();
+        unreadable(dir.path(), "1_locked.csv");
         fs::write(dir.path().join("2_good.csv"), "A\n1\n").unwrap();
         fs::write(dir.path().join("3_other.csv"), "B\n1\n").unwrap();
-        let cases: [(&'static str, Option<&str>); 7] = [
-            ("Attempting to determine", None),
-            ("has no headers", None),
-            ("to determine main headers:", None),
+        let cases: [(&'static str, Option<&str>); 6] = [
+            ("Main headers", None),
             ("Processing file", None),
+            ("is empty", None),
+            ("Could not read", None),
             ("do not match", None),
-            ("for records", None),
             ("Attempting to set", Some("2_good.csv")),
         ];
         for (needle, main) in cases {
@@ -389,24 +507,26 @@ mod tests {
                 warn: &mut warn,
                 quiet: false,
             };
-            let result = open_directory(dir.path(), main, &mut report);
+            let result = open_directory(dir.path(), main, AUTO, &mut report);
             assert!(result.is_err(), "{needle}");
         }
     }
 
     #[test]
-    fn quiet_reporter_writes_nothing_to_info() {
+    fn quiet_reporter_hides_info_but_not_warnings() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.csv"), "A\n1\n").unwrap();
+        fs::write(dir.path().join("b.csv"), "B\n1\n").unwrap();
         let (mut info, mut warn) = (Vec::new(), Vec::new());
         let mut report = Reporter {
             info: &mut info,
             warn: &mut warn,
             quiet: true,
         };
-        open_directory(dir.path(), None, &mut report).unwrap();
-        report.warn(format_args!("hidden")).unwrap();
+        open_directory(dir.path(), None, AUTO, &mut report).unwrap();
         assert!(info.is_empty());
-        assert!(warn.is_empty());
+        assert!(String::from_utf8(warn)
+            .unwrap()
+            .contains("b.csv' do not match"));
     }
 }
