@@ -1,6 +1,7 @@
 use anyhow::Result;
+use csv::StringRecord;
 
-use crate::domain::data::Dataset;
+use crate::domain::data::Schema;
 use crate::domain::filter::FilterCondition;
 
 pub struct ResolvedColumns {
@@ -9,19 +10,19 @@ pub struct ResolvedColumns {
 }
 
 pub fn resolve_display_columns(
-    dataset: &Dataset,
+    schema: &Schema,
     specified_columns: &Option<Vec<String>>,
 ) -> Result<ResolvedColumns> {
     let names = if let Some(ref cols) = specified_columns {
         let mut valid = Vec::new();
         for name in cols {
-            if let Some(index) = dataset.column_index(name) {
-                valid.push(dataset.headers[index].clone());
+            if let Some(index) = schema.column_index(name) {
+                valid.push(schema.headers[index].clone());
             } else {
                 anyhow::bail!(
                     "Specified display column '{}' not found in CSV headers: {:?}",
                     name,
-                    dataset.headers
+                    schema.headers
                 );
             }
         }
@@ -30,7 +31,7 @@ pub fn resolve_display_columns(
         }
         valid
     } else {
-        vec![dataset
+        vec![schema
             .headers
             .first()
             .ok_or_else(|| {
@@ -44,7 +45,7 @@ pub fn resolve_display_columns(
     let indices = names
         .iter()
         .map(|name| {
-            dataset
+            schema
                 .column_index(name)
                 .expect("Internal error: Validated display column name not found in headers.")
         })
@@ -59,12 +60,12 @@ pub struct ValidatedFilter<'a> {
 }
 
 pub fn validate_filters<'a>(
-    dataset: &Dataset,
+    schema: &Schema,
     filters: &'a [FilterCondition],
 ) -> Result<Vec<ValidatedFilter<'a>>> {
     let mut validated = Vec::new();
     for filter in filters {
-        if let Some(idx) = dataset.column_index(&filter.column) {
+        if let Some(idx) = schema.column_index(&filter.column) {
             validated.push(ValidatedFilter {
                 column_index: idx,
                 condition: filter,
@@ -73,25 +74,18 @@ pub fn validate_filters<'a>(
             anyhow::bail!(
                 "Filter column '{}' not found in CSV file headers: {:?}",
                 filter.column,
-                dataset.headers
+                schema.headers
             );
         }
     }
     Ok(validated)
 }
 
-pub fn filter_records<'a>(
-    records: &'a [csv::StringRecord],
-    validated_filters: &[ValidatedFilter<'_>],
-) -> Vec<&'a csv::StringRecord> {
-    records
+/// True when the record satisfies every filter (AND); true for no filters.
+pub fn matches_all(record: &StringRecord, validated_filters: &[ValidatedFilter<'_>]) -> bool {
+    validated_filters
         .iter()
-        .filter(|record| {
-            validated_filters
-                .iter()
-                .all(|vf| vf.condition.matches(record, vf.column_index))
-        })
-        .collect()
+        .all(|vf| vf.condition.matches(record, vf.column_index))
 }
 
 pub fn format_source_name(
@@ -119,6 +113,75 @@ pub fn format_filter_descriptions(filters: &[FilterCondition]) -> String {
         .join(" AND ")
 }
 
-pub fn select_random_record(records: &[csv::StringRecord]) -> Option<&csv::StringRecord> {
-    crate::domain::selection::select_random(records)
+/// Picks one item uniformly at random in a single pass.
+pub fn pick_random<T>(items: impl IntoIterator<Item = T>) -> Option<T> {
+    crate::domain::selection::select_random(items, &mut rand::rng())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::filter::Operator;
+
+    fn schema() -> Schema {
+        Schema::new(vec!["Name".into(), "Город".into(), "年".into()])
+    }
+
+    #[test]
+    fn resolves_default_column_to_first_header() {
+        let r = resolve_display_columns(&schema(), &None).unwrap();
+        assert_eq!(r.names, vec!["Name"]);
+        assert_eq!(r.indices, vec![0]);
+    }
+
+    #[test]
+    fn resolves_non_latin_columns() {
+        let cols = Some(vec!["年".to_string(), "Город".to_string()]);
+        let r = resolve_display_columns(&schema(), &cols).unwrap();
+        assert_eq!(r.indices, vec![2, 1]);
+    }
+
+    #[test]
+    fn rejects_unknown_display_and_filter_columns() {
+        assert!(resolve_display_columns(&schema(), &Some(vec!["Nope".into()])).is_err());
+        let filters = vec![FilterCondition::new(
+            "Nope".into(),
+            Operator::Eq,
+            "x".into(),
+        )];
+        assert!(validate_filters(&schema(), &filters).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_column_list_and_missing_headers() {
+        assert!(resolve_display_columns(&schema(), &Some(vec![])).is_err());
+        assert!(resolve_display_columns(&Schema::new(vec![]), &None).is_err());
+    }
+
+    #[test]
+    fn describes_sources() {
+        use std::path::PathBuf;
+        let some = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(format_source_name(&some("d"), &None), "directory 'd'");
+        assert_eq!(format_source_name(&None, &some("-")), "stdin");
+        assert_eq!(format_source_name(&None, &some("f.csv")), "file 'f.csv'");
+        assert_eq!(format_source_name(&None, &None), "stdin");
+    }
+
+    #[test]
+    fn matches_all_applies_and_logic() {
+        let f1 = FilterCondition::new("Name".into(), Operator::Eq, "a".into());
+        let f2 = FilterCondition::new("年".into(), Operator::GtEq, "2000".into());
+        let filters = vec![f1, f2];
+        let validated = validate_filters(&schema(), &filters).unwrap();
+        assert!(matches_all(
+            &StringRecord::from(vec!["a", "x", "2001"]),
+            &validated
+        ));
+        assert!(!matches_all(
+            &StringRecord::from(vec!["a", "x", "1999"]),
+            &validated
+        ));
+        assert!(matches_all(&StringRecord::from(vec!["z", "x", "1"]), &[]));
+    }
 }

@@ -1,3 +1,6 @@
+pub mod output;
+pub mod run;
+
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -87,10 +90,14 @@ Core Functionalities:
     * Allows you to quickly drill down to the data you need.
 
 * Unix-Friendly Output:
-    * Raw Mode (--raw): Output only the data values, one per line, 
+    * Raw Mode (--raw): Output only the data values, one record per line, 
         without any headers, numbering, or informational messages. 
-        This makes it ideal for piping the output of `csvpeek-rs` into 
-        other standard Unix tools like grep, sort, awk, or for use in scripts.
+        Fields are tab-separated; tabs, newlines and carriage returns 
+        inside a field are written as \\t, \\n and \\r so every record 
+        stays on one line. Errors still go to stderr. This makes it ideal 
+        for piping into grep, sort, awk, head, or for use in scripts.
+    * Output is streamed: large inputs are not held in memory, and a 
+        closed pipe (e.g. `| head`) ends the program cleanly.
 
 `csvpeek-rs` aims to be a simple yet powerful addition to your command-line 
 data toolkit, combining the performance of Rust with a user-friendly 
@@ -140,7 +147,8 @@ pub struct Args {
     #[clap(long = "columns", short = 'c', value_delimiter = ',')]
     pub columns: Option<Vec<String>>,
 
-    /// Output raw data values only, one per line (for piping).
+    /// Output raw data values only, one record per line (for piping).
+    /// Tabs and newlines inside fields are escaped as \t and \n; errors still go to stderr.
     #[clap(long)]
     pub raw: bool,
 
@@ -194,17 +202,12 @@ mod tests {
 
     #[test]
     fn test_parse_filter_arg_empty_key_error() {
-        let result = parse_filter_arg("=Value");
-        assert!(result.is_err());
-        if let Err(e) = result {
-            assert!(e.contains("Column name cannot be empty"));
-        }
-
-        let result_op = parse_filter_arg(">=Value");
-        assert!(result_op.is_err());
-        if let Err(e) = result_op {
-            assert!(e.contains("Column name cannot be empty"));
-        }
+        assert!(parse_filter_arg("=Value")
+            .unwrap_err()
+            .contains("Column name cannot be empty"));
+        assert!(parse_filter_arg(">=Value")
+            .unwrap_err()
+            .contains("Column name cannot be empty"));
     }
 
     #[test]

@@ -1,14 +1,12 @@
-use csv::StringRecord;
-
-#[derive(Debug, Clone)]
-pub struct Dataset {
+/// The column layout of a CSV source. Records are streamed separately.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Schema {
     pub headers: Vec<String>,
-    pub records: Vec<StringRecord>,
 }
 
-impl Dataset {
-    pub fn new(headers: Vec<String>, records: Vec<StringRecord>) -> Self {
-        Dataset { headers, records }
+impl Schema {
+    pub fn new(headers: Vec<String>) -> Self {
+        Schema { headers }
     }
 
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -16,56 +14,26 @@ impl Dataset {
             .iter()
             .position(|h| h.eq_ignore_ascii_case(name))
     }
-
-    pub fn headers_match(&self, other: &[String]) -> bool {
-        self.headers == other
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use csv::StringRecord;
 
-    fn test_dataset() -> Dataset {
-        Dataset::new(
-            vec!["Name".to_string(), "Age".to_string()],
-            vec![
-                StringRecord::from(vec!["Alice", "30"]),
-                StringRecord::from(vec!["Bob", "25"]),
-            ],
-        )
+    fn schema() -> Schema {
+        Schema::new(vec!["Name".to_string(), "Age".to_string()])
     }
 
     #[test]
-    fn test_dataset_new() {
-        let ds = test_dataset();
-        assert_eq!(ds.headers, vec!["Name", "Age"]);
-        assert_eq!(ds.records.len(), 2);
+    fn test_schema_new() {
+        assert_eq!(schema().headers, vec!["Name", "Age"]);
     }
 
     #[test]
     fn test_column_index_case_insensitive() {
-        let ds = test_dataset();
-        assert_eq!(ds.column_index("name"), Some(0));
-        assert_eq!(ds.column_index("AGE"), Some(1));
-        assert_eq!(ds.column_index("Unknown"), None);
-    }
-
-    #[test]
-    fn test_headers_match() {
-        let ds = test_dataset();
-        assert!(ds.headers_match(&[String::from("Name"), String::from("Age")]));
-        assert!(!ds.headers_match(&[String::from("Name")]));
-    }
-
-    #[test]
-    fn test_is_empty() {
-        let ds = Dataset::new(vec!["H".to_string()], vec![]);
-        assert!(ds.is_empty());
+        let s = schema();
+        assert_eq!(s.column_index("name"), Some(0));
+        assert_eq!(s.column_index("AGE"), Some(1));
+        assert_eq!(s.column_index("Unknown"), None);
     }
 }

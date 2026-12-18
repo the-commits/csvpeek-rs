@@ -1,0 +1,10 @@
+[alias]
+# Runs every unit and CLI test under cargo-llvm-cov and fails below 100% line,
+# region or function coverage. Extra flags pass through, e.g. `cargo cov --html`.
+# Needs: rustup component add llvm-tools-preview && cargo install cargo-llvm-cov
+cov = [
+    "llvm-cov", "--locked", "--all-targets",
+    "--fail-under-lines", "100",
+    "--fail-under-regions", "100",
+    "--fail-under-functions", "100",
+]
