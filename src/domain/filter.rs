@@ -50,12 +50,15 @@ pub enum Number {
 }
 
 impl Number {
+    /// Reads a numeral. A number has at least one digit, so the words `f64` also
+    /// accepts ("NaN", "inf", "infinity", in any case) stay text.
     pub fn parse(text: &str) -> Option<Number> {
         let text = text.trim();
         text.parse::<i128>()
             .map(Number::Int)
             .or_else(|_| text.parse::<f64>().map(Number::Float))
             .ok()
+            .filter(|_| text.bytes().any(|b| b.is_ascii_digit()))
     }
 
     fn as_f64(self) -> f64 {
@@ -81,7 +84,8 @@ pub struct FilterCondition {
     pub value: String,
     /// The value's canonical caseless form, used for text comparisons.
     folded: String,
-    /// The value as a number, when it is one; ordering then needs a numeric cell.
+    /// The value as a number, when it is one; every operator except `!=` then needs a
+    /// numeric cell.
     number: Option<Number>,
 }
 
@@ -238,6 +242,19 @@ mod tests {
             Some(Ordering::Greater)
         );
         assert_eq!(Number::Float(f64::NAN).compare(Number::Int(1)), None);
+    }
+
+    #[test]
+    fn test_nan_and_infinity_are_words_not_numbers() {
+        for word in ["NaN", "nan", "inf", "-Infinity", "+INF"] {
+            assert_eq!(Number::parse(word), None, "{word}");
+        }
+        assert_eq!(Number::parse("1e3"), Some(Number::Float(1000.0)));
+        let rec = |v: &str| StringRecord::from(vec![v.to_string()]);
+        assert!(cond(Operator::Eq, "Nan").matches(&rec("nan"), 0));
+        assert!(!cond(Operator::NotEq, "NaN").matches(&rec("NAN"), 0));
+        assert!(!cond(Operator::Eq, "inf").matches(&rec("Infinity"), 0));
+        assert!(!cond(Operator::GtEq, "0").matches(&rec("inf"), 0));
     }
 
     #[test]

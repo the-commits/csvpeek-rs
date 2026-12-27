@@ -248,6 +248,33 @@ fn unknown_encoding_label_is_rejected() {
         .stderr(predicates::str::contains("Unknown encoding 'klingon-1'"));
 }
 
+/// Labels the WHATWG standard maps to the "replacement" encoding, which decodes
+/// any input to a single U+FFFD: reading with them would lose every byte.
+const REPLACEMENT_LABELS: [&str; 6] = [
+    "replacement",
+    "csiso2022kr",
+    "hz-gb-2312",
+    "iso-2022-cn",
+    "iso-2022-cn-ext",
+    "ISO-2022-KR",
+];
+
+#[test]
+fn replacement_encoding_labels_are_rejected() {
+    let mut runs = 0;
+    for label in REPLACEMENT_LABELS {
+        assert_eq!(encoding(label), encoding_rs::REPLACEMENT, "{label}");
+        run_raw(b"A\n1\n", &["--encoding", label])
+            .code(2)
+            .stdout("")
+            .stderr(predicates::str::contains(format!(
+                "Unsupported encoding '{label}'"
+            )));
+        runs += 1;
+    }
+    assert_eq!(runs, REPLACEMENT_LABELS.len());
+}
+
 #[test]
 fn stdin_honours_the_encoding() {
     let (bytes, _, _) = encoding("windows-1251").encode("Город\nМосква\n");

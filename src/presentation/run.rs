@@ -7,7 +7,7 @@ use csv::StringRecord;
 use crate::application::{self, ValidatedFilter};
 use crate::domain::data::Schema;
 use crate::infrastructure::{self, ReadOptions, RecordIter, Reporter, SkipKind, Skipped, Source};
-use crate::presentation::output::push_fields;
+use crate::presentation::output::{escape_field, push_fields};
 use crate::presentation::Args;
 
 /// Runs the CLI against the given output streams and returns the exit code.
@@ -19,6 +19,7 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8> {
+    let err: &mut dyn Write = &mut Stderr(err);
     let quiet = args.raw || args.headers;
     let options = ReadOptions {
         encoding: args.encoding,
@@ -37,11 +38,19 @@ pub fn run(
         }
     };
 
+    // Input lost before the first record (an unreadable directory file) counts in
+    // every mode, --headers too: the headers may come from an incomplete vote.
+    let mut skips = Skips::default();
+    for skip in &source.skipped {
+        skips.note(skip, err);
+    }
+
     if args.headers {
+        // One header per line, escaped like fields so a line is always one header.
         for header in &source.headers {
-            writeln!(out, "{header}")?;
+            writeln!(out, "{}", escape_field(header))?;
         }
-        return Ok(0);
+        return skips.finish(err);
     }
 
     let schema = Schema::new(source.headers);
@@ -50,29 +59,35 @@ pub fn run(
     let validated = application::validate_filters(&schema, filters)?;
     let source_name = application::format_source_name(&args.directory, &args.data_file);
 
-    let mut skips = Skips::default();
     let records = report_skipped(source.records, err, &mut skips);
     if args.list {
         list(args, records, &columns, &validated, &source_name, out)?;
     } else {
         random(args, records, &columns, &source_name, out)?;
     }
-    for (count, what) in [
-        (skips.files, "unreadable file(s)"),
-        (skips.records, "malformed record(s)"),
-    ] {
-        if count > 0 {
-            writeln!(
-                err,
-                "Error: {count} {what} skipped; the output is incomplete."
-            )?;
-        }
+    skips.finish(err)
+}
+
+/// Stderr that reports its own closed pipe as an ordinary write error. Only a
+/// closed stdout is a normal end (`| head`, exit 0); when stderr is lost, the exit
+/// code is the last channel left to report errors and skipped input.
+struct Stderr<'a>(&'a mut dyn Write);
+
+impl Write for Stderr<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf).map_err(not_a_closed_stdout)
     }
-    Ok(if skips.files + skips.records > 0 {
-        1
-    } else {
-        0
-    })
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(not_a_closed_stdout)
+    }
+}
+
+fn not_a_closed_stdout(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::BrokenPipe => io::Error::other(format!("stderr: {error}")),
+        _ => error,
+    }
 }
 
 /// How much input was skipped, by kind.
@@ -80,6 +95,34 @@ pub fn run(
 struct Skips {
     files: usize,
     records: usize,
+}
+
+impl Skips {
+    /// Warns about one skipped item on `err` and counts it.
+    fn note(&mut self, skip: &Skipped, err: &mut dyn Write) {
+        match skip.kind {
+            SkipKind::File => self.files += 1,
+            SkipKind::Record => self.records += 1,
+        }
+        let _ = writeln!(err, "Warning: {skip}");
+    }
+
+    /// Writes one summary line per kind of skipped input and returns the exit
+    /// code: 1 when anything was skipped, so scripts notice.
+    fn finish(&self, err: &mut dyn Write) -> Result<u8> {
+        for (count, what) in [
+            (self.files, "unreadable file(s)"),
+            (self.records, "malformed record(s)"),
+        ] {
+            if count > 0 {
+                writeln!(
+                    err,
+                    "Error: {count} {what} skipped; the output is incomplete."
+                )?;
+            }
+        }
+        Ok(if self.files + self.records > 0 { 1 } else { 0 })
+    }
 }
 
 type Records<'a> = Box<dyn Iterator<Item = Result<StringRecord>> + 'a>;
@@ -94,11 +137,7 @@ fn report_skipped<'a>(
     Box::new(records.filter_map(move |record| match record {
         Err(e) => match e.downcast::<Skipped>() {
             Ok(skip) => {
-                match skip.kind {
-                    SkipKind::File => skips.files += 1,
-                    SkipKind::Record => skips.records += 1,
-                }
-                let _ = writeln!(err, "Warning: {skip}");
+                skips.note(&skip, err);
                 None
             }
             Err(other) => Some(Err(other)),
@@ -134,6 +173,8 @@ fn load_source(
         if path.to_string_lossy() == "-" {
             if !quiet && stdin_is_terminal {
                 writeln!(out, "Reading CSV data from stdin (specified by '-f -')...")?;
+                // Stdout is buffered: show the prompt before blocking on the terminal.
+                out.flush()?;
             }
             return infrastructure::source_from_reader(stdin, "stdin", options).map(Some);
         }
@@ -323,6 +364,67 @@ mod tests {
         assert!(out.starts_with("Reading CSV data from stdin (specified by '-f -')...\n"));
     }
 
+    /// Stdout that remembers whether it has been flushed.
+    struct Screen {
+        flushed: std::rc::Rc<std::cell::Cell<bool>>,
+        written: Vec<u8>,
+    }
+
+    impl Write for Screen {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed.set(true);
+            Ok(())
+        }
+    }
+
+    /// A terminal user who only starts typing once the prompt is on screen.
+    struct Typist {
+        prompt_shown: std::rc::Rc<std::cell::Cell<bool>>,
+        input: io::Cursor<&'static [u8]>,
+    }
+
+    impl Read for Typist {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(
+                self.prompt_shown.get(),
+                "stdin read before the prompt was shown"
+            );
+            self.input.read(buf)
+        }
+    }
+
+    #[test]
+    fn explicit_stdin_prompt_is_shown_before_waiting_for_input() {
+        let flushed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut out = Screen {
+            flushed: flushed.clone(),
+            written: Vec::new(),
+        };
+        let stdin = Box::new(Typist {
+            prompt_shown: flushed,
+            input: io::Cursor::new(b"A\n1\n"),
+        });
+        let args = Args::try_parse_from(["csvpeek-rs", "-f", "-", "--list"]).unwrap();
+        let code = run(&args, stdin, true, &mut out, &mut Vec::new());
+        assert_eq!(code.unwrap(), 0);
+        assert!(String::from_utf8(out.written)
+            .unwrap()
+            .starts_with("Reading CSV data from stdin (specified by '-f -')...\n"));
+    }
+
+    #[test]
+    fn failed_flush_of_the_stdin_prompt_is_passed_up() {
+        let args = Args::try_parse_from(["csvpeek-rs", "-f", "-", "--list"]).unwrap();
+        let (mut out, mut err) = (FailOn::failing_flush(), Vec::new());
+        let input = Box::new(io::Cursor::new("A\n1\n".to_string()));
+        assert!(run(&args, input, true, &mut out, &mut err).is_err());
+    }
+
     #[test]
     fn piped_stdin_without_flags_is_read() {
         let (code, out, _) = run_stdin(&["--list", "-c", "År"], SONGS, false);
@@ -415,16 +517,22 @@ mod tests {
         std::fs::write(&locked, "A\n2\n").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         let path = dir.path().to_str().unwrap();
-        let args = Args::try_parse_from(["csvpeek-rs", "-d", path, "--list", "--raw"]).unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&args, Box::new(io::empty()), false, &mut out, &mut err).unwrap();
-        let err = String::from_utf8(err).unwrap();
-        assert_eq!(code, 1);
-        assert_eq!(out, b"1\n");
-        assert!(
-            err.ends_with("Error: 1 unreadable file(s) skipped; the output is incomplete.\n"),
-            "{err}"
-        );
+        // The lost file counts whether records are read or only the headers.
+        for (mode, shown) in [(&["--list", "--raw"][..], "1\n"), (&["--headers"], "A\n")] {
+            let mut argv = vec!["csvpeek-rs", "-d", path];
+            argv.extend_from_slice(mode);
+            let args = Args::try_parse_from(argv).unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(&args, Box::new(io::empty()), false, &mut out, &mut err).unwrap();
+            let err = String::from_utf8(err).unwrap();
+            assert_eq!(code, 1, "{mode:?}");
+            assert_eq!(String::from_utf8(out).unwrap(), shown, "{mode:?}");
+            assert!(err.contains("Warning: Could not read CSV file '"), "{err}");
+            assert!(
+                err.ends_with("Error: 1 unreadable file(s) skipped; the output is incomplete.\n"),
+                "{err}"
+            );
+        }
         let failed = run_failing(&["-d", path, "--list"], "", false, "unreadable file(s)");
         assert!(failed.is_err());
     }
@@ -551,6 +659,61 @@ mod tests {
             code_for(Err(e), Ok(())),
             (1, "Error: outer: inner\n".into())
         );
+    }
+
+    #[test]
+    fn stderr_adapter_renames_only_a_closed_pipe() {
+        let mut pipe = FailOn::failing_flush();
+        let mut stderr = Stderr(&mut pipe);
+        stderr.write_all(b"kept").unwrap();
+        let flush = stderr.flush().unwrap_err();
+        assert_eq!(flush.kind(), io::ErrorKind::Other);
+        assert!(flush.to_string().starts_with("stderr: "), "{flush}");
+        assert_eq!(pipe.written, b"kept");
+
+        struct DiskFull;
+        impl Write for DiskFull {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut full = DiskFull;
+        let mut stderr = Stderr(&mut full);
+        let error = stderr.write_all(b"x").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        stderr.flush().unwrap();
+    }
+
+    #[test]
+    fn closed_stderr_is_not_a_normal_end() {
+        // A closed stdout ends the run normally; a closed stderr must not.
+        let cases: [(&[&str], &str, bool, &'static str); 3] = [
+            (
+                &["--list", "--raw"],
+                "A\n1\n2,3\n",
+                false,
+                "malformed record(s)",
+            ),
+            (&[], "", true, "No input source"),
+            (&["-f", "-", "--headers"], "A\n", false, "never written"),
+        ];
+        for (argv, stdin, terminal, needle) in cases {
+            let args =
+                Args::try_parse_from(std::iter::once("csvpeek-rs").chain(argv.iter().copied()))
+                    .unwrap();
+            let (mut out, mut err) = (Vec::new(), FailOn::new(needle));
+            let input = Box::new(io::Cursor::new(stdin.to_string()));
+            let result = run(&args, input, terminal, &mut out, &mut err);
+            let expected = if needle == "never written" { 0 } else { 1 };
+            assert_eq!(
+                exit_code(result, Ok(()), &mut Vec::new()),
+                expected,
+                "{needle}"
+            );
+        }
     }
 
     #[test]
