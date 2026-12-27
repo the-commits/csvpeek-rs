@@ -1,0 +1,6 @@
+# The version that develops, tests and builds the releases. The oldest version that can
+# compile the program is `rust-version` in Cargo.toml.
+[toolchain]
+channel = "1.98.0"
+profile = "minimal"
+components = ["rustfmt", "clippy", "llvm-tools"]

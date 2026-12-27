@@ -12,7 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
    A new option or value is added as a matrix dimension and to the oracle *before* it is implemented.
 3. **100% coverage.** `cargo cov` must pass: 100% of lines, regions and functions, with no exclusions and no `#[coverage(off)]`. CI enforces it. Remove unreachable code instead of hiding it. Reach error paths with injected readers and writers (`src/test_support.rs`: `FailOn`, `broken_after`). The unit-test binary must cover the code on its own, because the CLI-run copy of the code is scored separately.
-4. **Tooling is cargo first, then `just`.** Use cargo aliases in `.cargo/config.toml`; add a `justfile` only for tasks that chain several commands. No bash wrapper scripts. The existing `compile-all-platforms.sh` stays as it is.
+4. **Tooling is cargo first, then `just`.** Use cargo aliases in `.cargo/config.toml`; use the `justfile` only for tasks that chain several commands. No script files.
 5. Before pushing, run `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
 
 ## Commands
@@ -25,10 +25,12 @@ cargo test --locked --bin csvpeek-rs        # unit tests only
 cargo test --locked fold                    # tests whose name contains "fold"
 cargo cov                                   # coverage gate (cargo-llvm-cov, 100%); `cargo cov --html` for a report
 cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
-./compile-all-platforms.sh                  # release builds via `cross` (Linux, Windows) into releases/
+cargo deny --locked check                   # vulnerabilities and licences (needs cargo-deny)
+just                                        # lists the release tasks (needs just, cargo-about)
+just pack x86_64-unknown-linux-musl linux-x86_64   # one release archive, into dist/
 ```
 
-`cargo cov` needs `rustup component add llvm-tools-preview` and `cargo install cargo-llvm-cov`.
+`rust-toolchain.toml` pins Rust; `rust-version` in `Cargo.toml` is the oldest version that works. `cargo cov` needs `cargo install cargo-llvm-cov`.
 
 ## Architecture
 
@@ -72,7 +74,9 @@ Behaviour that spans files:
 
 - `tests/features/`: the feature matrices (`reading`, `filtering`, `directory`, `output`, `encoding`). All but `directory` use the multi-script fixture in `tests/common/mod.rs`: Chinese, Japanese, Korean, Cyrillic, Greek, Arabic, Hebrew, Thai, Devanagari, Swedish, German, emoji and combining marks. `encoding` round-trips every WHATWG encoding.
 - `tests/cli_tests.rs`: the original CLI tests. They assert exact output text, so wording changes break them on purpose.
+- `tests/features/compat.rs` freezes the command lines from before 0.2.0 and marks where the published 0.1.1 differs. Change it only together with a changelog entry.
 - Unit tests sit next to the code.
+- Tests also run on Windows and as the superuser: write expected paths through `common::native`, and take read permission away with `lock`, which tells whether it worked.
 
 ## Versions
 
@@ -93,4 +97,10 @@ The project follows [Semantic Versioning 2.0.0](https://semver.org/).
 - The release pull request removes `-dev` and dates the changelog. The first pull request after a release sets the next `-dev`.
 - Tags are annotated and signed: `X.Y.Z`, no `v`. The GitHub release has the same title.
 
-CI (`.github/workflows/rust.yml`) runs tests, rustfmt and clippy, and the coverage gate. Builds and publishing depend on all three. A tag that equals `version` in `Cargo.toml` creates a draft GitHub release and publishes to crates.io. A version that the crates.io index already lists is skipped.
+## CI
+
+- `rust.yml` tests on Linux and Windows and runs the lints, the coverage gate, the oldest Rust, cargo-deny and a dry-run package. The job `ci` needs all of them and is the only required check. macOS is tested on pull requests, but not required.
+- `release.yml` runs on a tag: check, test, build, draft release, crates.io, release made public. Everything that can fail comes before the upload, and every job can be run again. Started by hand on `main`, it is a rehearsal that publishes nothing.
+- crates.io gets a short-lived token through trusted publishing. No token is stored.
+- Actions are pinned by commit, tools by version in `env`. Dependabot proposes updates to `develop`.
+- Published files must not contain e-mail addresses or home directory paths: `just check-traces`.

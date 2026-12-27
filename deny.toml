@@ -1,0 +1,26 @@
+# cargo deny check: vulnerabilities, licences and where dependencies come from.
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+[licenses]
+# Every licence here may be part of a program under GPL-3.0-only.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "GPL-3.0-only",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+]
+unused-allowed-license = "deny"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

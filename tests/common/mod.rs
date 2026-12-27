@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use assert_cmd::Command;
 use std::fs;
@@ -42,6 +42,11 @@ pub fn scripts_csv() -> String {
 
 pub fn write(dir: &Path, name: &str, contents: impl AsRef<[u8]>) {
     fs::write(dir.join(name), contents).expect("write test file");
+}
+
+/// Text with paths as this system writes them: `./a.csv` is `.\a.csv` on Windows.
+pub fn native(text: &str) -> String {
+    text.replace('/', std::path::MAIN_SEPARATOR_STR)
 }
 
 pub fn bin() -> Command {

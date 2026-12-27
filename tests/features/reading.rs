@@ -7,7 +7,7 @@
 //! both). Every combination runs the binary and is checked against `expect`,
 //! including the invalid ones (usage errors, unknown column).
 
-use crate::common::{bin, SCRIPTS};
+use crate::common::{bin, native, SCRIPTS};
 use encoding_rs::Encoding;
 use std::fs;
 use tempfile::tempdir;
@@ -164,12 +164,12 @@ fn expect(case: &Case, rows: &[Row]) -> Expect {
 
     let raw = matches!(case.mode, Mode::ListRaw | Mode::RandomRaw);
     let quiet = raw || case.mode == Mode::Headers;
-    let warnings = if case.source == Source::Directory {
+    let warnings = native(if case.source == Source::Directory {
         STRAY_WARNING
     } else {
         ""
-    };
-    let prefix = if quiet {
+    });
+    let prefix = native(&if quiet {
         String::new()
     } else {
         match case.source {
@@ -184,10 +184,10 @@ fn expect(case: &Case, rows: &[Row]) -> Expect {
                 Processing file for data: ./part2.CSV\n"
                 .to_string(),
         }
-    };
+    });
 
     if case.mode == Mode::Headers {
-        return Expect::Exact(0, "Script\nWord\nYear\n".into(), warnings.into());
+        return Expect::Exact(0, "Script\nWord\nYear\n".into(), warnings.clone());
     }
 
     let (names, indices): (Vec<&str>, Vec<usize>) = match case.columns {
@@ -216,7 +216,7 @@ fn expect(case: &Case, rows: &[Row]) -> Expect {
         Mode::RandomRaw => Expect::OneOf(
             String::new(),
             rows.iter().map(|r| format!("{}\n", fields(r))).collect(),
-            warnings.into(),
+            warnings.clone(),
         ),
         Mode::RandomNumbered => Expect::OneOf(
             prefix,
@@ -229,7 +229,7 @@ fn expect(case: &Case, rows: &[Row]) -> Expect {
                     )
                 })
                 .collect(),
-            warnings.into(),
+            warnings.clone(),
         ),
         _ => {
             let wanted_word = |r: &Row| r[1] == "привет";
@@ -245,13 +245,13 @@ fn expect(case: &Case, rows: &[Row]) -> Expect {
                 .collect();
             if case.mode == Mode::ListRaw {
                 let out: String = matched.iter().map(|r| format!("{}\n", fields(r))).collect();
-                return Expect::Exact(0, out, warnings.into());
+                return Expect::Exact(0, out, warnings.clone());
             }
             if matched.is_empty() {
                 return Expect::Exact(
                     0,
                     format!("{prefix}No entries matched your filter.\n"),
-                    warnings.into(),
+                    warnings.clone(),
                 );
             }
             let description = match case.filter {
@@ -270,7 +270,7 @@ fn expect(case: &Case, rows: &[Row]) -> Expect {
             for (n, row) in matched.iter().enumerate() {
                 out.push_str(&format!("{}. {}\n", n + 1, fields(row)));
             }
-            Expect::Exact(0, out, warnings.into())
+            Expect::Exact(0, out, warnings.clone())
         }
     }
 }

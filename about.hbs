@@ -1,0 +1,19 @@
+Third-party licences
+====================
+
+csvpeek-rs contains the software below. It also contains the Rust standard library
+(MIT or Apache-2.0, https://www.rust-lang.org/policies/licenses) and, on Linux, the
+musl C library (MIT, https://musl.libc.org).
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
