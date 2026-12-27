@@ -21,20 +21,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cargo test --locked                         # all tests
 cargo test --locked --test features         # feature matrices (tests/features/)
 cargo test --locked --test features reading # one feature module
-cargo test --locked --bin csvpeek-rs        # unit tests only
+cargo test --locked --lib                   # unit tests only
 cargo test --locked fold                    # tests whose name contains "fold"
 cargo cov                                   # coverage gate (cargo-llvm-cov, 100%); `cargo cov --html` for a report
 cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
 cargo deny --locked check                   # vulnerabilities and licences (needs cargo-deny)
 just                                        # lists the release tasks (needs just, cargo-about)
 just pack x86_64-unknown-linux-musl linux-x86_64   # one release archive, into dist/
+just bench OTHER_BINARY                     # speed and memory against another build (needs hyperfine 2)
 ```
 
 `rust-toolchain.toml` pins Rust; `rust-version` in `Cargo.toml` is the oldest version that works. `cargo cov` needs `cargo install cargo-llvm-cov`.
 
 ## Architecture
 
-Binary-only crate (no `lib.rs`) with DDD layers:
+A library with one entry point, `run(args, Streams) -> exit code`, and a `main.rs` that only wires it to the process. The library exists for the program and its tests; its interface is not covered by the version number. DDD layers:
 
 - `domain/`: pure rules.
   - `Schema`: headers and caseless column lookup.
@@ -50,9 +51,8 @@ Binary-only crate (no `lib.rs`) with DDD layers:
 - `presentation/`:
   - clap `Args` and `parse_filter_arg`, which splits at the first operator from the left and rejects `<>`.
   - `output` builds each line as a `String`, escaping `\t`, `\n` and `\r`.
-  - `run::run(args, stdin, stdin_is_terminal, out, err)` holds all orchestration.
+  - `run::run` parses the arguments, buffers and flushes stdout and maps the outcome to an exit code; `execute` holds the orchestration. Nothing else touches the process, the clock or randomness: the seed of the random row comes in through `Streams`.
   - `exit_code` maps the results to exit statuses.
-- `main.rs`: only wiring. It locks a buffered stdout, calls `run`, flushes, and returns `exit_code`.
 
 Behaviour that spans files:
 

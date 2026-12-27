@@ -75,7 +75,7 @@ jobs:
         run: |
           version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
           rustup toolchain install "$version" --profile minimal
-          cargo "+$version" check --locked --bins
+          cargo "+$version" check --locked --lib --bins
 
   dependencies:
     name: Vulnerabilities and licences

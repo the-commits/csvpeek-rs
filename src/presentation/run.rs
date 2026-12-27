@@ -1,7 +1,8 @@
-use std::io::{self, Read, Write};
+use std::ffi::OsString;
+use std::io::{self, BufWriter, Read, Write};
 
 use anyhow::Result;
-use clap::CommandFactory;
+use clap::{CommandFactory, Parser};
 use csv::StringRecord;
 
 use crate::application::{self, ValidatedFilter};
@@ -10,12 +11,66 @@ use crate::infrastructure::{self, ReadOptions, RecordIter, Reporter, SkipKind, S
 use crate::presentation::output::{escape_field, push_fields};
 use crate::presentation::Args;
 
-/// Runs the CLI against the given output streams and returns the exit code.
-/// Errors are returned to the caller, which reports them on stderr.
-pub fn run(
+/// Everything the program reads and writes besides files.
+pub struct Streams<'a> {
+    pub stdin: Box<dyn Read + Send>,
+    /// On a terminal, stdin is read only when `-f -` asks for it.
+    pub stdin_is_terminal: bool,
+    /// Buffered by [`run`], which also flushes it.
+    pub stdout: &'a mut dyn Write,
+    pub stdout_is_terminal: bool,
+    pub stderr: &'a mut dyn Write,
+    /// Decides the random row: the same seed and input give the same row.
+    pub seed: u64,
+}
+
+/// Runs the program and returns its exit code. The first argument is the name of the
+/// program, as in [`std::env::args_os`].
+///
+/// ```
+/// let mut stdout = Vec::new();
+/// let code = csvpeek_rs::run(
+///     ["csvpeek-rs", "--list", "--raw"].map(Into::into).to_vec(),
+///     csvpeek_rs::Streams {
+///         stdin: Box::new("City\nOslo\nRome\n".as_bytes()),
+///         stdin_is_terminal: false,
+///         stdout: &mut stdout,
+///         stdout_is_terminal: false,
+///         stderr: &mut std::io::stderr(),
+///         seed: 0,
+///     },
+/// );
+/// assert_eq!((code, stdout.as_slice()), (0, "Oslo\nRome\n".as_bytes()));
+/// ```
+pub fn run(args: Vec<OsString>, streams: Streams) -> u8 {
+    let err = streams.stderr;
+    let mut out = BufWriter::new(streams.stdout);
+    let result = match Args::try_parse_from(args) {
+        Ok(args) => {
+            let (stdin, terminal) = (streams.stdin, streams.stdin_is_terminal);
+            execute(&args, stdin, terminal, streams.seed, &mut out, err)
+        }
+        Err(usage) if usage.use_stderr() => {
+            let _ = write!(err, "{usage}");
+            return USAGE_ERROR;
+        }
+        // --help and --version
+        Err(text) => write!(out, "{text}").map(|()| 0).map_err(Into::into),
+    };
+    // Flush before reporting: buffered output must not be lost on any exit path.
+    let flushed = out.flush();
+    exit_code(result, flushed, err)
+}
+
+/// The exit code of a command line that cannot be understood, the same as clap's.
+const USAGE_ERROR: u8 = 2;
+
+/// Runs parsed arguments. Errors are returned to the caller, which reports them.
+fn execute(
     args: &Args,
     stdin: Box<dyn Read>,
     stdin_is_terminal: bool,
+    seed: u64,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8> {
@@ -63,7 +118,7 @@ pub fn run(
     if args.list {
         list(args, records, &columns, &validated, &source_name, out)?;
     } else {
-        random(args, records, &columns, &source_name, out)?;
+        random(args, records, &columns, &source_name, seed, out)?;
     }
     skips.finish(err)
 }
@@ -259,6 +314,7 @@ fn random(
     records: Records<'_>,
     columns: &application::ResolvedColumns,
     source_name: &str,
+    seed: u64,
     out: &mut dyn Write,
 ) -> Result<()> {
     let mut failure = None;
@@ -269,7 +325,7 @@ fn random(
             None
         }
     });
-    let picked: Option<StringRecord> = application::pick_random(valid);
+    let picked: Option<StringRecord> = application::pick_random(valid, seed);
     if let Some(e) = failure {
         return Err(e);
     }
@@ -298,7 +354,7 @@ fn random(
 
 /// Turns the outcome of `run` and of the final stdout flush into an exit code,
 /// reporting errors on `err`. A closed output pipe is a normal end (exit 0).
-pub fn exit_code(result: Result<u8>, flushed: io::Result<()>, err: &mut dyn Write) -> u8 {
+fn exit_code(result: Result<u8>, flushed: io::Result<()>, err: &mut dyn Write) -> u8 {
     let code = match result {
         Ok(code) => code,
         Err(e) if is_broken_pipe(&e) => 0,
@@ -317,7 +373,7 @@ pub fn exit_code(result: Result<u8>, flushed: io::Result<()>, err: &mut dyn Writ
 }
 
 /// True when the error, or anything it wraps, is a closed output pipe.
-pub fn is_broken_pipe(error: &anyhow::Error) -> bool {
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<io::Error>()
@@ -340,12 +396,25 @@ mod tests {
             .unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let input = Box::new(io::Cursor::new(stdin.to_string()));
-        let code = run(&args, input, terminal, &mut out, &mut err);
+        let code = execute(&args, input, terminal, 0, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    /// A stream that cannot take a single byte.
+    struct FullDisk;
+
+    impl Write for FullDisk {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     const SONGS: &str = "Title,År\nHey Jude,1968\n夜に駆ける,2019\n";
@@ -410,7 +479,7 @@ mod tests {
             input: io::Cursor::new(b"A\n1\n"),
         });
         let args = Args::try_parse_from(["csvpeek-rs", "-f", "-", "--list"]).unwrap();
-        let code = run(&args, stdin, true, &mut out, &mut Vec::new());
+        let code = execute(&args, stdin, true, 0, &mut out, &mut Vec::new());
         assert_eq!(code.unwrap(), 0);
         assert!(String::from_utf8(out.written)
             .unwrap()
@@ -422,7 +491,7 @@ mod tests {
         let args = Args::try_parse_from(["csvpeek-rs", "-f", "-", "--list"]).unwrap();
         let (mut out, mut err) = (FailOn::failing_flush(), Vec::new());
         let input = Box::new(io::Cursor::new("A\n1\n".to_string()));
-        assert!(run(&args, input, true, &mut out, &mut err).is_err());
+        assert!(execute(&args, input, true, 0, &mut out, &mut err).is_err());
     }
 
     #[test]
@@ -494,7 +563,7 @@ mod tests {
                     .unwrap();
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let input = crate::test_support::broken_after("Header,Second\n");
-            let result = run(&args, input, false, &mut out, &mut err);
+            let result = execute(&args, input, false, 0, &mut out, &mut err);
             assert!(
                 format!("{:#}", result.unwrap_err()).contains("disk gone"),
                 "{argv:?}"
@@ -523,7 +592,7 @@ mod tests {
             argv.extend_from_slice(mode);
             let args = Args::try_parse_from(argv).unwrap();
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = run(&args, Box::new(io::empty()), false, &mut out, &mut err).unwrap();
+            let code = execute(&args, Box::new(io::empty()), false, 0, &mut out, &mut err).unwrap();
             let err = String::from_utf8(err).unwrap();
             assert_eq!(code, u8::from(lost), "{mode:?}");
             assert!(out.starts_with(shown.as_bytes()), "{mode:?}");
@@ -576,7 +645,7 @@ mod tests {
             .unwrap();
         let (mut out, mut err) = (FailOn::new(needle), FailOn::new(needle));
         let input = Box::new(io::Cursor::new(stdin.to_string()));
-        run(&args, input, terminal, &mut out, &mut err)
+        execute(&args, input, terminal, 0, &mut out, &mut err)
     }
 
     #[test]
@@ -615,7 +684,7 @@ mod tests {
         let args = Args::try_parse_from(["csvpeek-rs"]).unwrap();
         let (mut out, mut err) = (FailOn::failing_flush(), Vec::new());
         let input = Box::new(io::Cursor::new(String::new()));
-        assert!(run(&args, input, true, &mut out, &mut err).is_err());
+        assert!(execute(&args, input, true, 0, &mut out, &mut err).is_err());
     }
 
     #[test]
@@ -670,16 +739,7 @@ mod tests {
         assert!(flush.to_string().starts_with("stderr: "), "{flush}");
         assert_eq!(pipe.written, b"kept");
 
-        struct DiskFull;
-        impl Write for DiskFull {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::from(io::ErrorKind::StorageFull))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut full = DiskFull;
+        let mut full = FullDisk;
         let mut stderr = Stderr(&mut full);
         let error = stderr.write_all(b"x").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
@@ -705,7 +765,7 @@ mod tests {
                     .unwrap();
             let (mut out, mut err) = (Vec::new(), FailOn::new(needle));
             let input = Box::new(io::Cursor::new(stdin.to_string()));
-            let result = run(&args, input, terminal, &mut out, &mut err);
+            let result = execute(&args, input, terminal, 0, &mut out, &mut err);
             let expected = if needle == "never written" { 0 } else { 1 };
             assert_eq!(
                 exit_code(result, Ok(()), &mut Vec::new()),
@@ -740,5 +800,108 @@ mod tests {
         let e = anyhow::Error::from(io::Error::from(io::ErrorKind::BrokenPipe)).context("writing");
         assert!(is_broken_pipe(&e));
         assert!(!is_broken_pipe(&anyhow::anyhow!("other")));
+    }
+
+    /// The whole program, from its arguments to its exit code.
+    fn program(
+        argv: &[&str],
+        stdin: &'static str,
+        seed: u64,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> u8 {
+        let args = std::iter::once("csvpeek-rs").chain(argv.iter().copied());
+        run(
+            args.map(OsString::from).collect(),
+            Streams {
+                stdin: Box::new(stdin.as_bytes()),
+                stdin_is_terminal: false,
+                stdout: out,
+                stdout_is_terminal: false,
+                stderr: err,
+                seed,
+            },
+        )
+    }
+
+    #[test]
+    fn help_and_version_go_to_stdout_and_usage_errors_to_stderr() {
+        let version = concat!("csvpeek-rs ", env!("CARGO_PKG_VERSION"), "\n");
+        for (argv, code, stdout, stderr) in [
+            (&["--version"][..], 0, version, ""),
+            (&["--help"], 0, "Usage: csvpeek-rs", ""),
+            (&["--nope"], 2, "", "unexpected argument '--nope'"),
+            (&["--list", "--raw"], 0, "1\n", ""),
+        ] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                program(argv, "A\n1\n", 0, &mut out, &mut err),
+                code,
+                "{argv:?}"
+            );
+            let (out, err) = (
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            );
+            assert!(
+                out.contains(stdout) && err.contains(stderr),
+                "{argv:?}: {out}{err}"
+            );
+            assert_eq!(
+                (out.is_empty(), err.is_empty()),
+                (stdout.is_empty(), stderr.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_whatever_was_written() {
+        for argv in [&["--help"][..], &["--list", "--raw"]] {
+            let (mut out, mut err) = (FullDisk, Vec::new());
+            assert_eq!(
+                program(argv, "A\n1\n", 0, &mut out, &mut err),
+                1,
+                "{argv:?}"
+            );
+            let err = String::from_utf8(err).unwrap();
+            assert!(err.starts_with("Error: "), "{argv:?}: {err}");
+            // A closed pipe is a normal end.
+            let mut out = FailOn::new("");
+            assert_eq!(
+                program(argv, "A\n1\n", 0, &mut out, &mut Vec::new()),
+                0,
+                "{argv:?}"
+            );
+        }
+        // The exit code of a usage error does not depend on whether it can be shown.
+        assert_eq!(
+            program(&["--nope"], "", 0, &mut Vec::new(), &mut FailOn::new("")),
+            2
+        );
+    }
+
+    #[test]
+    fn the_seed_decides_the_random_row_and_every_row_is_as_likely() {
+        const ROWS: usize = 4;
+        const SEEDS: u64 = 1000;
+        let mut hits = [0u32; ROWS];
+        for seed in 0..SEEDS {
+            let pick = || {
+                let mut out = Vec::new();
+                program(
+                    &["--raw"],
+                    "N\n0\n1\n2\n3\n",
+                    seed,
+                    &mut out,
+                    &mut Vec::new(),
+                );
+                String::from_utf8(out).unwrap()
+            };
+            let row = pick();
+            assert_eq!(row, pick(), "seed {seed}");
+            hits[row.trim().parse::<usize>().unwrap()] += 1;
+        }
+        // 250 are expected of each; six standard deviations are 82.
+        assert!(hits.iter().all(|n| (168..=332).contains(n)), "{hits:?}");
     }
 }
