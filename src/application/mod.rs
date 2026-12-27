@@ -1,3 +1,6 @@
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+
 use anyhow::Result;
 use csv::StringRecord;
 
@@ -113,9 +116,9 @@ pub fn format_filter_descriptions(filters: &[FilterCondition]) -> String {
         .join(" AND ")
 }
 
-/// Picks one item uniformly at random in a single pass.
-pub fn pick_random<T>(items: impl IntoIterator<Item = T>) -> Option<T> {
-    crate::domain::selection::select_random(items, &mut rand::rng())
+/// Picks one item uniformly at random in a single pass. The seed decides which.
+pub fn pick_random<T>(items: impl IntoIterator<Item = T>, seed: u64) -> Option<T> {
+    crate::domain::selection::select_random(items, &mut StdRng::seed_from_u64(seed))
 }
 
 #[cfg(test)]
