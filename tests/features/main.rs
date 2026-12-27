@@ -1,6 +1,6 @@
 //! Feature tests: every feature runs the real binary over all combinations of its
 //! input values and checks the result against an oracle. Each feature module also
-//! asserts at least one error. See CLAUDE.md for the rules.
+//! asserts how many combinations it ran and at least one error (exit code and stderr).
 
 #[path = "../common/mod.rs"]
 mod common;

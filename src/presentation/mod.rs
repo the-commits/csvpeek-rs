@@ -10,13 +10,20 @@ use encoding_rs::Encoding;
 use crate::domain::filter::{FilterCondition, Operator};
 
 /// Parses a WHATWG encoding label such as `windows-1251`, `shift_jis` or `utf-16le`.
+/// Labels of the `replacement` encoding (e.g. `iso-2022-kr`) are refused: it
+/// decodes any input to a single U+FFFD, so every byte would be lost.
 pub fn parse_encoding(label: &str) -> Result<&'static Encoding, String> {
-    Encoding::for_label(label.trim().as_bytes()).ok_or_else(|| {
-        format!(
+    match Encoding::for_label(label.trim().as_bytes()) {
+        Some(encoding) if encoding == encoding_rs::REPLACEMENT => Err(format!(
+            "Unsupported encoding '{label}': it maps to the WHATWG 'replacement' \
+             encoding, which turns the whole input into one U+FFFD."
+        )),
+        Some(encoding) => Ok(encoding),
+        None => Err(format!(
             "Unknown encoding '{label}'. Use a WHATWG label such as utf-8, utf-16le, \
              windows-1251, iso-8859-1, shift_jis, euc-kr, gbk or big5."
-        )
-    })
+        )),
+    }
 }
 
 /// Finds the first operator from the left, so operator characters later in the
@@ -120,13 +127,14 @@ Core Functionalities:
     * Precisely filter rows using the --filter \"COLUMN<OP>VALUE\" syntax 
         (e.g., \"Age>=30\", \"City!=London\"). OP can be =, !=, >, <, >=, <=. 
         This can be repeated for multiple AND-conditions.
-    * = and != ignore letter case in every script (Unicode case folding 
-        and normalization: 'straße' = 'STRASSE', and a precomposed 'é' 
-        equals 'e' plus a combining accent). Column names given to 
-        -c and --filter match the same way.
-    * When the filter value is a number, <, >, <=, >= compare numbers 
-        (integers exactly, so large IDs work) and rows whose cell is not a 
-        number are left out. Otherwise the comparison is by text.
+    * A text value ignores letter case in every script, for = and != and
+        for ordering too (Unicode case folding and normalization:
+        'straße' = 'STRASSE', and a precomposed 'é' equals 'e' plus a
+        combining accent). Column names given to -c and --filter match
+        the same way.
+    * When the filter value is a number, every operator compares numbers
+        (integers exactly, so large IDs work; 1990.0 = 1990). A cell that
+        is not a number passes only !=. NaN and inf are words, not numbers.
     * The first operator in the filter splits it, so later operator 
         characters belong to the value: 'Expr=a>=b'. Use != for 
         'not equal' (<> is rejected).
@@ -160,7 +168,8 @@ pub struct Args {
     pub list: bool,
 
     /// Filter the list based on COLUMN<OP>VALUE (e.g., "Age>=30", "City!=London").
-    /// = and != ignore case in any script; a numeric VALUE compares numbers only.
+    /// Text compares caselessly in any script; a numeric VALUE compares numbers,
+    /// and a cell that is not a number then passes only !=.
     /// OP can be =, !=, >, <, >=, <=. Can be repeated for multiple AND conditions.
     /// Used with --list.
     #[clap(long, value_parser = parse_filter_arg, requires = "list", num_args = 0..)]
@@ -284,6 +293,35 @@ mod tests {
         assert!(parse_filter_arg(">=Value")
             .unwrap_err()
             .contains("Column name cannot be empty"));
+    }
+
+    #[test]
+    fn test_help_describes_the_filter_rules_the_code_applies() {
+        use clap::CommandFactory;
+        let help = Args::command().render_long_help().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for rule in [
+            "every operator compares numbers",
+            "1990.0 = 1990",
+            "A cell that is not a number passes only !=",
+            "NaN and inf are words, not numbers",
+            "for ordering too",
+        ] {
+            assert!(help.contains(rule), "--help lacks: {rule}");
+        }
+        assert!(!help.contains("Otherwise the comparison is by text"));
+    }
+
+    #[test]
+    fn test_parse_encoding_rejects_labels_of_the_replacement_encoding() {
+        for label in ["replacement", "ISO-2022-KR", " hz-gb-2312 "] {
+            assert!(
+                parse_encoding(label)
+                    .unwrap_err()
+                    .contains(&format!("Unsupported encoding '{label}'")),
+                "{label}"
+            );
+        }
     }
 
     #[test]

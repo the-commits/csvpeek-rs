@@ -19,6 +19,9 @@ pub type Input = Box<dyn Read>;
 /// A CSV input: its header row plus a lazy stream of its data records.
 pub struct Source {
     pub headers: Vec<String>,
+    /// Input already lost before the first record is read, such as a directory
+    /// file that could not be opened. The caller reports it in every mode.
+    pub skipped: Vec<Skipped>,
     pub records: RecordIter,
 }
 
@@ -36,8 +39,8 @@ pub enum SkipKind {
     File,
 }
 
-/// Input that could not be used and was skipped. Carried inside the record
-/// stream's error so the caller can warn, count it and keep going.
+/// Input that could not be used and was skipped. Carried in `Source::skipped`, or
+/// inside the record stream's error, so the caller can warn, count it and keep going.
 #[derive(Debug)]
 pub struct Skipped {
     pub kind: SkipKind,
@@ -49,14 +52,14 @@ impl Skipped {
         anyhow::Error::new(Skipped { kind, message })
     }
 
-    fn unreadable_file(path: &Path, cause: &anyhow::Error) -> anyhow::Error {
-        Skipped::error(
-            SkipKind::File,
-            format!(
+    fn unreadable_file(path: &Path, cause: &anyhow::Error) -> Skipped {
+        Skipped {
+            kind: SkipKind::File,
+            message: format!(
                 "Could not read CSV file '{}': {cause:#}. Skipping.",
                 path.display()
             ),
-        )
+        }
     }
 }
 
@@ -155,6 +158,7 @@ pub fn source_from_reader(input: Input, label: &str, options: ReadOptions) -> Re
     }
     Ok(Source {
         headers,
+        skipped: Vec::new(),
         records: records(reader, label.to_string()),
     })
 }
@@ -198,7 +202,10 @@ pub fn chain_records(paths: Vec<PathBuf>, options: ReadOptions) -> RecordIter {
                 csv_reader(Box::new(file), options),
                 path.display().to_string(),
             ),
-            Err(e) => Box::new(std::iter::once(Err(Skipped::unreadable_file(&path, &e)))),
+            // A file that went away after the header scan is lost data too.
+            Err(e) => Box::new(std::iter::once(Err(anyhow::Error::new(
+                Skipped::unreadable_file(&path, &e),
+            )))),
         }
     }))
 }
@@ -265,15 +272,15 @@ pub fn open_directory(
                 "Warning: Headers in file '{}' do not match main headers. Skipping records from this file.",
                 path.display()
             ))?,
-            // Reported through the record stream, so it counts as lost data.
+            // Lost data: the caller warns about it and exits 1, in every mode.
             Err(e) => unreadable.push(Skipped::unreadable_file(&path, &e)),
         }
     }
 
-    let lost_files = unreadable.into_iter().map(Err);
     Ok(Source {
         headers: main_headers,
-        records: Box::new(lost_files.chain(chain_records(matching, options))),
+        skipped: unreadable,
+        records: chain_records(matching, options),
     })
 }
 
@@ -302,9 +309,8 @@ fn main_headers_from_named(
             path.display()
         ),
         Err(e) => anyhow::bail!(
-            "Failed to load headers from specified main header file '{}': {}",
-            path.display(),
-            e
+            "Failed to load headers from specified main header file '{}': {e:#}",
+            path.display()
         ),
     }
 }
@@ -464,17 +470,12 @@ mod tests {
         let (result, info, warn) = open_dir(dir.path(), None);
         let source = result.unwrap();
         assert_eq!(source.headers, vec!["Ω"]);
-        let mut records = source.records;
-        // The unreadable file is reported through the stream, so it counts as lost data.
-        let lost = records
-            .next()
-            .unwrap()
-            .unwrap_err()
-            .downcast::<Skipped>()
-            .unwrap();
+        // The unreadable file is handed over as lost data before any record is read.
+        assert_eq!(source.skipped.len(), 1, "{:?}", source.skipped);
+        let lost = &source.skipped[0];
         assert_eq!(lost.kind, SkipKind::File);
         assert!(lost.message.contains("1_locked.csv'"), "{}", lost.message);
-        let rows: Vec<String> = records.map(|r| r.unwrap()[0].to_string()).collect();
+        let rows: Vec<String> = source.records.map(|r| r.unwrap()[0].to_string()).collect();
         assert_eq!(rows, ["α", "β"]);
         assert!(info.contains("Main headers: Ω"));
         assert!(info.contains("Processing file for data:"));
@@ -514,7 +515,10 @@ mod tests {
         let message = |name| format!("{:#}", open_dir(dir.path(), Some(name)).0.err().unwrap());
         assert!(message("missing.csv").contains("not found or is not a .csv file"));
         assert!(message("empty.csv").contains("is empty or has no headers"));
-        assert!(message("locked.csv").contains("Failed to load headers"));
+        let locked = message("locked.csv");
+        assert!(locked.contains("Failed to load headers"), "{locked}");
+        // The operating system's reason survives, not only the outer context.
+        assert!(locked.contains("(os error 13)"), "{locked}");
     }
 
     #[test]

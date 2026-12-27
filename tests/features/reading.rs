@@ -374,8 +374,9 @@ fn check(case: &Case, rows: &[Row]) {
     }
 }
 
-/// Runs every mode x columns x filter combination for one source and encoding.
-fn matrix(source: Source, enc: Enc) {
+/// Runs every mode x columns x filter combination for one source and encoding,
+/// and returns how many combinations it ran.
+fn matrix(source: Source, enc: Enc) -> usize {
     let rows = rows(enc);
     assert!(rows.len() >= 4, "{enc:?}: too few rows to test");
     assert!(
@@ -400,32 +401,34 @@ fn matrix(source: Source, enc: Enc) {
             }
         }
     }
-    assert_eq!(runs, MODES.len() * COLUMNS.len() * FILTERS.len());
+    runs
 }
 
-macro_rules! matrix_tests {
-    ($($name:ident: $source:ident, $enc:ident;)*) => {
-        $(#[test] fn $name() { matrix(Source::$source, Enc::$enc); })*
-    };
-}
+const SOURCES: [Source; 4] = [
+    Source::File,
+    Source::StdinExplicit,
+    Source::StdinPiped,
+    Source::Directory,
+];
+const ENCODINGS: [Enc; 4] = [Enc::Utf8, Enc::Utf8Bom, Enc::Utf16LeBom, Enc::Windows1251];
 
-matrix_tests! {
-    file_utf8: File, Utf8;
-    file_utf8_bom: File, Utf8Bom;
-    file_utf16le_bom: File, Utf16LeBom;
-    file_windows_1251: File, Windows1251;
-    stdin_explicit_utf8: StdinExplicit, Utf8;
-    stdin_explicit_utf8_bom: StdinExplicit, Utf8Bom;
-    stdin_explicit_utf16le_bom: StdinExplicit, Utf16LeBom;
-    stdin_explicit_windows_1251: StdinExplicit, Windows1251;
-    stdin_piped_utf8: StdinPiped, Utf8;
-    stdin_piped_utf8_bom: StdinPiped, Utf8Bom;
-    stdin_piped_utf16le_bom: StdinPiped, Utf16LeBom;
-    stdin_piped_windows_1251: StdinPiped, Windows1251;
-    directory_utf8: Directory, Utf8;
-    directory_utf8_bom: Directory, Utf8Bom;
-    directory_utf16le_bom: Directory, Utf16LeBom;
-    directory_windows_1251: Directory, Windows1251;
+/// Every source x encoding x mode x columns x filter combination. Each source and
+/// encoding pair runs on its own thread, so the whole matrix stays fast.
+#[test]
+fn every_source_encoding_mode_columns_and_filter() {
+    let runs: usize = std::thread::scope(|scope| {
+        let mut pairs = Vec::new();
+        for source in SOURCES {
+            for enc in ENCODINGS {
+                pairs.push(scope.spawn(move || matrix(source, enc)));
+            }
+        }
+        pairs.into_iter().map(|pair| pair.join().unwrap()).sum()
+    });
+    assert_eq!(
+        runs,
+        SOURCES.len() * ENCODINGS.len() * MODES.len() * COLUMNS.len() * FILTERS.len()
+    );
 }
 
 #[test]

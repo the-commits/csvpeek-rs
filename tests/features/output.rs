@@ -120,6 +120,49 @@ fn closed_pipe_in_numbered_mode_exits_cleanly() {
     assert_survives_closed_pipe(&[]);
 }
 
+/// Runs the binary with stderr connected to a pipe nobody reads, so every write
+/// to stderr fails with EPIPE. Returns stdout and the exit code.
+fn run_with_closed_stderr(dir: &std::path::Path, args: &[&str]) -> (String, Option<i32>) {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_csvpeek-rs"))
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::from(writer))
+        .output()
+        .unwrap();
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        output.status.code(),
+    )
+}
+
+#[test]
+fn closed_stderr_is_not_a_normal_end() {
+    // Only a closed stdout ends the program normally (exit 0). When stderr is
+    // gone the exit code is the last channel left, so skipped input and errors
+    // must still give exit 1, in every mode.
+    let dir = tempdir().unwrap();
+    write(dir.path(), "bad.csv", "A\n1\n2,3\n4\n");
+    write(dir.path(), "other.csv", "Z\nz\n");
+    write(dir.path(), "x.csv", "A\n5\n");
+    let cases: [(&[&str], &str); 4] = [
+        (&["-f", "bad.csv", "--list", "--raw"], "1\n4\n"),
+        (&["-f", "bad.csv", "--list"], ""),
+        (&["-f", "bad.csv", "--raw"], ""),
+        (&["-d", ".", "--list", "--raw"], ""),
+    ];
+    let mut runs = 0;
+    for (args, stdout_prefix) in cases {
+        let (stdout, code) = run_with_closed_stderr(dir.path(), args);
+        assert_eq!(code, Some(1), "{args:?}: stdout {stdout:?}");
+        assert!(stdout.starts_with(stdout_prefix), "{args:?}: {stdout:?}");
+        runs += 1;
+    }
+    assert_eq!(runs, cases.len());
+}
+
 #[test]
 fn random_mode_streams_and_picks_a_real_row() {
     let dir = tempdir().unwrap();
@@ -216,6 +259,38 @@ fn every_field_kind_in_every_output_mode() {
         }
     }
     assert_eq!(runs, FIELDS.len() * 4);
+}
+
+#[test]
+fn every_field_kind_as_a_header_name() {
+    // --headers prints one header per line, so header names are escaped like fields.
+    let mut runs = 0;
+    for (kind, value) in FIELDS {
+        for position in ["first", "last"] {
+            let dir = tempdir().unwrap();
+            let quoted = format!("\"{}\"", value.replace('"', "\"\""));
+            let (header, expected) = match position {
+                "first" => (
+                    format!("{quoted},Kind\n"),
+                    format!("{}\nKind\n", escaped(value)),
+                ),
+                _ => (
+                    format!("Kind,{quoted}\n"),
+                    format!("Kind\n{}\n", escaped(value)),
+                ),
+            };
+            write(dir.path(), "h.csv", format!("{header}{kind},x\n"));
+            bin()
+                .current_dir(dir.path())
+                .args(["-f", "h.csv", "--headers"])
+                .assert()
+                .success()
+                .stdout(expected)
+                .stderr("");
+            runs += 1;
+        }
+    }
+    assert_eq!(runs, FIELDS.len() * 2);
 }
 
 #[test]

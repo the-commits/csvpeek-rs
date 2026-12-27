@@ -76,6 +76,20 @@ fn numeric_filter_skips_non_numeric_cells() {
 }
 
 #[test]
+fn nan_and_infinity_are_words_not_numbers() {
+    let csv = "Name,Score\nNan,1\nBob,NaN\nAnn,inf\n";
+    list_raw(csv, &["-c", "Name", "--filter", "Name=nan"])
+        .success()
+        .stdout("Nan\n");
+    list_raw(csv, &["-c", "Name", "--filter", "Score!=NaN"])
+        .success()
+        .stdout("Nan\nAnn\n");
+    list_raw(csv, &["-c", "Name", "--filter", "Score>=0"])
+        .success()
+        .stdout("Nan\n");
+}
+
+#[test]
 fn text_filter_still_compares_text() {
     let csv = "W\napple\nbanana\ncherry\n";
     list_raw(csv, &["--filter", "W>banana"])
@@ -127,7 +141,7 @@ fn angle_bracket_not_equal_is_rejected_with_a_hint() {
 // Matrix: every operator x every kind of filter value x every kind of cell.
 // The expected rows come from `reference`, an independent statement of the rules.
 
-const CELLS: [&str; 11] = [
+const CELLS: [&str; 14] = [
     "1990",
     "2001",
     "9007199254740993",
@@ -139,8 +153,11 @@ const CELLS: [&str; 11] = [
     "Banana",
     "ПРИВЕТ",
     "straße",
+    "NaN",
+    "inf",
+    "-Infinity",
 ];
-const VALUES: [&str; 7] = [
+const VALUES: [&str; 9] = [
     "2000",
     "9007199254740992",
     "1.5",
@@ -148,6 +165,8 @@ const VALUES: [&str; 7] = [
     "привет",
     "STRASSE",
     "N/A",
+    "nan",
+    "Inf",
 ];
 const OPERATORS: [&str; 6] = ["=", "!=", "<", ">", "<=", ">="];
 
@@ -157,7 +176,22 @@ enum Num {
     Float(f64),
 }
 
+/// A numeral: an optional sign, digits with at most one decimal point, then an
+/// optional exponent. Words such as "NaN" or "inf" are text, not numbers.
+fn numeral(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    let digits = mantissa.replacen('.', "", 1);
+    [digits.as_str(), exponent]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn number(text: &str) -> Option<Num> {
+    if !numeral(text) {
+        return None;
+    }
     text.parse::<i128>()
         .map(Num::Int)
         .ok()

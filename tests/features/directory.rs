@@ -149,7 +149,7 @@ fn spaces_around_fields_and_column_names_are_ignored() {
 // ---------------------------------------------------------------------------
 // Matrix: extension case of the data files x position of a stray file with other
 // headers x --main-header-file choice x a malformed row in the second data file x
-// an unreadable file.
+// an unreadable file x output mode (records with --list --raw, or --headers).
 
 #[derive(Clone, Copy, Debug)]
 enum Main {
@@ -166,17 +166,26 @@ fn every_directory_layout_combination() {
             for main in [Main::Majority, Main::DataFile, Main::StrayFile] {
                 for malformed in [false, true] {
                     for locked in [false, true] {
-                        directory_case(ext, stray, main, malformed, locked);
-                        runs += 1;
+                        for headers in [false, true] {
+                            directory_case(ext, stray, main, malformed, locked, headers);
+                            runs += 1;
+                        }
                     }
                 }
             }
         }
     }
-    assert_eq!(runs, 3 * 2 * 3 * 2 * 2);
+    assert_eq!(runs, 3 * 2 * 3 * 2 * 2 * 2);
 }
 
-fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool, locked: bool) {
+fn directory_case(
+    ext: &str,
+    stray: &str,
+    main: Main,
+    malformed: bool,
+    locked: bool,
+    headers: bool,
+) {
     let dir = tempdir().unwrap();
     let (d1, d2) = (format!("d1.{ext}"), format!("d2.{ext}"));
     write(dir.path(), &d1, "A,B\nα,1\nβ,2\n");
@@ -195,8 +204,12 @@ fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool, locked: b
     }
 
     let mut cmd = bin();
-    cmd.current_dir(dir.path())
-        .args(["-d", ".", "--list", "--raw"]);
+    cmd.current_dir(dir.path()).args(["-d", "."]);
+    if headers {
+        cmd.arg("--headers");
+    } else {
+        cmd.args(["--list", "--raw"]);
+    }
     match main {
         Main::Majority => &mut cmd,
         Main::DataFile => cmd.args(["-m", &d1]),
@@ -207,7 +220,8 @@ fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool, locked: b
         String::from_utf8(out.stdout).unwrap(),
         String::from_utf8(out.stderr).unwrap(),
     );
-    let at = format!("{ext}/{stray}/{main:?}/malformed={malformed}/locked={locked}");
+    let at =
+        format!("{ext}/{stray}/{main:?}/malformed={malformed}/locked={locked}/headers={headers}");
     let lost_file = if locked {
         "Warning: Could not read CSV file './c_locked.csv': Could not open './c_locked.csv': \
          Permission denied (os error 13). Skipping.\n"
@@ -223,31 +237,37 @@ fn directory_case(ext: &str, stray: &str, main: Main, malformed: bool, locked: b
         format!("Warning: Headers in file './{name}' do not match main headers. Skipping records from this file.\n")
     };
 
-    // Order on stderr: header mismatches found while scanning, then each skipped
-    // file and record as the stream reaches it, then one summary line per kind.
-    if let Main::StrayFile = main {
-        assert_eq!(stdout, "z\n", "{at}");
-        let expected = format!("{}{}{lost_file}{files_summary}", skipped(&d1), skipped(&d2));
-        assert_eq!(stderr, expected, "{at}");
-        assert_eq!(out.status.code(), Some(if locked { 1 } else { 0 }), "{at}");
-        return;
-    }
-    assert_eq!(stdout, "α\nβ\nγ\nδ\n", "{at}");
-    let mut expected = skipped(stray);
+    // What the main headers select: the stray file alone, or the two data files.
+    let (mismatched, header_rows, data_rows) = match main {
+        Main::StrayFile => (format!("{}{}", skipped(&d1), skipped(&d2)), "Z\n", "z\n"),
+        _ => (skipped(stray), "A\nB\n", "α\nβ\nγ\nδ\n"),
+    };
+    // The malformed row is only met when the records of the data files are read.
+    let bad_record = malformed && !headers && !matches!(main, Main::StrayFile);
+
+    // Order on stderr: header mismatches found while scanning, then each unreadable
+    // file, then each malformed record as the stream reaches it, then one summary
+    // line per kind. An unreadable file is lost data in every mode, --headers too.
+    assert_eq!(
+        stdout,
+        if headers { header_rows } else { data_rows },
+        "{at}"
+    );
+    let mut expected = mismatched;
     expected.push_str(lost_file);
-    if malformed {
+    if bad_record {
         expected.push_str(&format!(
             "Warning: Skipping malformed record in './{d2}' at line 3: found 3 field(s), expected 2.\n"
         ));
     }
     expected.push_str(files_summary);
-    if malformed {
+    if bad_record {
         expected.push_str("Error: 1 malformed record(s) skipped; the output is incomplete.\n");
     }
     assert_eq!(stderr, expected, "{at}");
     assert_eq!(
         out.status.code(),
-        Some(if malformed || locked { 1 } else { 0 }),
+        Some(if bad_record || locked { 1 } else { 0 }),
         "{at}"
     );
 }
