@@ -44,8 +44,7 @@ Everything here is compared with the published version 0.1.1.
 
 - Filter values may contain operator characters: `Expr=a>=b` splits at the first operator.
 - Integers of up to 38 digits are compared exactly.
-- Invalid bytes are shown as U+FFFD instead of stopping the run, and a byte order mark no
-  longer becomes part of the first column name.
+- Invalid bytes are shown as U+FFFD instead of stopping the run.
 - A reader that closes the pipe early, such as `head`, ends the program normally.
 
 ## [0.1.1] - 2026-07-06
