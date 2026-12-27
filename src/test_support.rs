@@ -1,5 +1,9 @@
 use std::io::{self, Read, Write};
 
+#[path = "test_lock.rs"]
+mod lock;
+pub use lock::lock;
+
 /// A reader that serves `head` and then fails, like a disk that goes away
 /// mid-file. Lets a test reach the non-recoverable read error path.
 pub fn broken_after(head: &'static str) -> Box<dyn Read> {

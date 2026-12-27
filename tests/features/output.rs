@@ -160,7 +160,7 @@ fn closed_stderr_is_not_a_normal_end() {
         assert!(stdout.starts_with(stdout_prefix), "{args:?}: {stdout:?}");
         runs += 1;
     }
-    assert_eq!(runs, cases.len());
+    assert_eq!(runs, 4);
 }
 
 #[test]
@@ -196,7 +196,10 @@ fn stdin_with_unicode_round_trips() {
 // ---------------------------------------------------------------------------
 // Matrix: every kind of field content x every output mode.
 
-const FIELDS: [(&str, &str); 8] = [
+const FIELDS: [(&str, &str); 11] = [
+    ("empty", ""),
+    ("comma", "a,b"),
+    ("quote", "say \"hi\""),
     ("padded", "  padded  "),
     ("plain", "abc"),
     ("tab", "a\tb"),
@@ -258,7 +261,7 @@ fn every_field_kind_in_every_output_mode() {
             runs += 1;
         }
     }
-    assert_eq!(runs, FIELDS.len() * 4);
+    assert_eq!(runs, 44);
 }
 
 #[test]
@@ -290,7 +293,7 @@ fn every_field_kind_as_a_header_name() {
             runs += 1;
         }
     }
-    assert_eq!(runs, FIELDS.len() * 2);
+    assert_eq!(runs, 22);
 }
 
 #[test]

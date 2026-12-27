@@ -425,10 +425,7 @@ fn every_source_encoding_mode_columns_and_filter() {
         }
         pairs.into_iter().map(|pair| pair.join().unwrap()).sum()
     });
-    assert_eq!(
-        runs,
-        SOURCES.len() * ENCODINGS.len() * MODES.len() * COLUMNS.len() * FILTERS.len()
-    );
+    assert_eq!(runs, 1280);
 }
 
 #[test]

@@ -5,8 +5,10 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod compat;
 mod directory;
 mod encoding;
 mod filtering;
+mod flags;
 mod output;
 mod reading;
