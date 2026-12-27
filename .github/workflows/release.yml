@@ -28,6 +28,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_ABOUT: 0.9.3
   JUST: 1.60.0
+  MDBOOK: 0.5.4
 
 jobs:
   check:
@@ -173,6 +174,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
 
+  site:
+    name: Publish the guide
+    if: github.event_name == 'push'
+    needs: public
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: read
+      id-token: write
+      pages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: just@${{ env.JUST }},mdbook@${{ env.MDBOOK }}
+      - run: just site
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: target/site
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deploy
+
   rehearsal:
     name: Rehearse the release
     if: github.event_name == 'workflow_dispatch'
@@ -182,6 +211,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      pages: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -207,5 +237,7 @@ jobs:
           trap 'gh api --method DELETE "repos/$GH_REPO/releases/$id"' EXIT
           gh release upload "$name" dist/*
           [ "$(gh api "repos/$GH_REPO/releases/$id/assets" --jq length)" = "$(ls dist | wc -l)" ]
+      - name: The guide can be published
+        run: '[ "$(gh api "repos/$GH_REPO/pages" --jq .build_type)" = workflow ]'
       # crates.io hands out a token only if trusted publishing is set up. It is not used.
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6

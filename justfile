@@ -136,6 +136,14 @@ publish:
     fi
     same_commit
 
+# Builds the guide, with the API pages under api/, into target/site.
+site:
+    mdbook build docs
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --lib --no-deps --document-private-items
+    cp -r target/doc target/site/api
+    printf '<!doctype html><meta charset="utf-8"><title>API</title><meta http-equiv="refresh" content="0; url=csvpeek_rs/index.html"><a href="csvpeek_rs/index.html">API</a>\n' > target/site/api/index.html
+    just check-traces target/site
+
 # Writes the input files of `bench`, each of about `megabytes` MB, unless they exist.
 bench-data megabytes="40":
     #!/usr/bin/env bash

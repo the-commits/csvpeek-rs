@@ -81,78 +81,36 @@ pub fn parse_filter_arg(s: &str) -> Result<FilterCondition, String> {
     ))
 }
 
-const LONG_ABOUT: &str =
-    "csvpeek-rs: Quickly Inspect and Process Your CSV Data from the Command Line
+const LONG_ABOUT: &str = "\
+List, filter and sample CSV data from files, directories and standard input.
 
-`csvpeek-rs` is a fast and flexible command-line utility, written in Rust, 
-designed to make peeking into and processing CSV (Comma-Separated Values) 
-files effortless directly from your terminal. Whether you need a quick 
-glance at a large CSV, extract specific information, or prepare data for 
-further command-line processing, `csvpeek-rs` offers a streamlined experience.
+The first row is always the header. Without --list, one random row is shown.
 
-Core Functionalities:
+  csvpeek-rs -f songs.csv --list --filter 'Year>=1990' -c Title,Year
+  csvpeek-rs -d collection --list --raw | sort
+  csvpeek-rs -f songs.csv --headers
 
-* Versatile Data Input:
-    * Process individual CSV files using the -f <file> flag.
-    * Read data directly from stdin by specifying -f - or by piping 
-        output from other commands.
-    * Aggregate data from all .csv files (any letter case) within a 
-        directory using the -d <directory> flag. Files whose headers 
-        match the main headers are merged; the main headers are the ones 
-        most files share (ties go to the file that sorts first), or 
-        those of --main-header-file. Other files are skipped with a 
-        warning on stderr.
-    * Any character encoding: a UTF-8 or UTF-16 byte order mark is 
-        detected, other encodings are chosen with --encoding (e.g. 
-        windows-1251, iso-8859-1, shift_jis, euc-kr, gbk, big5). Invalid 
-        bytes are shown as U+FFFD instead of failing the run.
-    * Spaces around fields and header names are ignored.
-    * A malformed record (wrong number of fields) is skipped with a 
-        warning naming its file and line; the remaining records are 
-        still processed, and the exit code is 1 so scripts notice.
-    * If no input is specified and stdin is a terminal, `csvpeek-rs` 
-        provides helpful usage instructions and exits.
+Filters
+  Write them in single quotes: the shell would take > as a file to write to.
+  When the value is a number, every operator compares numbers (1990.0 = 1990).
+  A cell that is not a number passes only !=. NaN and inf are words, not numbers.
+  Any other value is compared as text, ignoring letter case in every script,
+  for ordering too. The first operator splits the filter: Expr=a>=b looks for
+  a>=b.
 
-* Flexible Data Display & Extraction:
-    * List Mode (--list): Display rows from your CSV data. By default, 
-        it shows the first column, but you can specify any column(s) using 
-        --columns \"Column Name\" (or -c \"Col1,Col2\").
-    * Random Row Selection: If no mode (like --list) is specified, 
-        `csvpeek-rs` will pick and display a single random row (from the 
-        chosen display column(s)), perfect for sampling data.
-    * Customizable Display Column(s) (--columns): Choose exactly 
-        which column's data you want to see for both listing and random selection.
+Input
+  A UTF-8 or UTF-16 byte order mark is recognised. Bytes that are invalid in the
+  encoding are shown as U+FFFD. Spaces around cells and column names are ignored.
+  In a directory, files are read whose header is the one that most files share;
+  a tie goes to the file that sorts first. The others are skipped with a warning.
 
-* Powerful Filtering:
-    * Precisely filter rows using the --filter \"COLUMN<OP>VALUE\" syntax 
-        (e.g., \"Age>=30\", \"City!=London\"). OP can be =, !=, >, <, >=, <=. 
-        This can be repeated for multiple AND-conditions.
-    * A text value ignores letter case in every script, for = and != and
-        for ordering too (Unicode case folding and normalization:
-        'straße' = 'STRASSE', and a precomposed 'é' equals 'e' plus a
-        combining accent). Column names given to -c and --filter match
-        the same way.
-    * When the filter value is a number, every operator compares numbers
-        (integers exactly, so large IDs work; 1990.0 = 1990). A cell that
-        is not a number passes only !=. NaN and inf are words, not numbers.
-    * The first operator in the filter splits it, so later operator 
-        characters belong to the value: 'Expr=a>=b'. Use != for 
-        'not equal' (<> is rejected).
-    * Allows you to quickly drill down to the data you need.
+Exit codes
+  0  success, also when nothing matched or the reader closed the pipe early
+  1  an error, or input was skipped: a row with the wrong number of cells, or a
+     file in a directory that cannot be read
+  2  the command line cannot be understood
 
-* Unix-Friendly Output:
-    * Raw Mode (--raw): Output only the data values, one record per line, 
-        without any headers, numbering, or informational messages. 
-        Fields are tab-separated; tabs, newlines and carriage returns 
-        inside a field are written as \\t, \\n and \\r so every record 
-        stays on one line. Errors still go to stderr. This makes it ideal 
-        for piping into grep, sort, awk, head, or for use in scripts.
-    * Output is streamed: large inputs are not held in memory, and a 
-        closed pipe (e.g. `| head`) ends the program cleanly.
-
-`csvpeek-rs` aims to be a simple yet powerful addition to your command-line 
-data toolkit, combining the performance of Rust with a user-friendly 
-interface for common CSV operations.";
+Guide: https://the-commits.github.io/csvpeek-rs/";
 
 #[derive(Parser, Debug)]
 #[clap(
@@ -164,31 +122,27 @@ interface for common CSV operations.";
     long_about = LONG_ABOUT
 )]
 pub struct Args {
-    /// Display the list (first column by default).
+    /// List the rows instead of showing one random row
     #[clap(short, long, group = "mode")]
     pub list: bool,
 
-    /// Filter the list based on COLUMN<OP>VALUE (e.g., "Age>=30", "City!=London").
-    /// Text compares caselessly in any script; a numeric VALUE compares numbers,
-    /// and a cell that is not a number then passes only !=.
-    /// OP can be =, !=, >, <, >=, <=. Can be repeated for multiple AND conditions.
-    /// Used with --list.
-    #[clap(long, value_parser = parse_filter_arg, requires = "list", num_args = 0..)]
+    /// List only rows that match, e.g. 'Year>=1990'. Repeat for AND
+    ///
+    /// The operators are =, !=, <, <=, > and >=. Needs --list.
+    #[clap(long, value_parser = parse_filter_arg, requires = "list", num_args = 0.., value_name = "CONDITION")]
     pub filter: Option<Vec<FilterCondition>>,
 
-    /// Path to a single CSV data file. Use "-" to read from stdin.
-    /// If neither -f nor -d is given, an attempt to read from stdin (if piped) or show help.
-    #[clap(long, short = 'f')]
+    /// Read this file; - is standard input
+    ///
+    /// Without -f and -d, piped standard input is read.
+    #[clap(long, short = 'f', value_name = "FILE")]
     pub data_file: Option<PathBuf>,
 
-    /// Path to a directory whose .csv files (any letter case) are merged.
-    /// Files are combined when their headers match the main headers: those shared
-    /// by most files, or those of --main-header-file. Cannot be used with -f.
+    /// Read all .csv files of a directory that have the same header
     #[clap(long, short = 'd', conflicts_with = "data_file")]
     pub directory: Option<PathBuf>,
 
-    /// Specify a file within the input directory (used with -d/--directory)
-    /// to define the main headers against which other files will be compared.
+    /// The file in the directory whose header decides
     #[clap(
         long = "main-header-file",
         short = 'm',
@@ -197,24 +151,29 @@ pub struct Args {
     )]
     pub main_header_file: Option<String>,
 
-    /// Specify column(s) to display. Use comma-separated values or repeat the flag.
-    /// Defaults to the first column if not specified.
-    #[clap(long = "columns", short = 'c', value_delimiter = ',')]
+    /// The columns to show, separated by commas [default: the first]
+    #[clap(
+        long = "columns",
+        short = 'c',
+        value_delimiter = ',',
+        value_name = "NAMES"
+    )]
     pub columns: Option<Vec<String>>,
 
-    /// Output raw data values only, one record per line (for piping).
-    /// Tabs and newlines inside fields are escaped as \t and \n; errors still go to stderr.
+    /// Only data: one row per line, cells separated by tabs
+    ///
+    /// Tabs and line breaks inside cells are written as \t, \n and \r. Warnings and
+    /// errors still go to standard error.
     #[clap(long)]
     pub raw: bool,
 
-    /// Character encoding of the input, as a WHATWG label (e.g. windows-1251,
-    /// iso-8859-1, shift_jis, euc-kr, gbk, big5, utf-16le). Default: detect a
-    /// UTF-8 or UTF-16 byte order mark, otherwise UTF-8 with invalid bytes shown as U+FFFD.
+    /// The encoding of the input, e.g. windows-1252 or shift_jis [default: utf-8]
+    ///
+    /// Any label of the WHATWG standard. A byte order mark wins.
     #[clap(long, value_name = "LABEL", value_parser = parse_encoding)]
     pub encoding: Option<&'static Encoding>,
 
-    /// Display only the header row from the CSV data and exit.
-    /// Cannot be used with --list, --filter, --columns, or --raw.
+    /// Show only the column names, one per line
     #[clap(long, conflicts_with_all = ["list", "filter", "columns", "raw"])]
     pub headers: bool,
 }
