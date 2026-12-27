@@ -157,6 +157,8 @@ interface for common CSV operations.";
 #[derive(Parser, Debug)]
 #[clap(
     name = env!("CARGO_PKG_NAME"),
+    // The same in every message, also where the file is called csvpeek-rs.exe.
+    bin_name = env!("CARGO_PKG_NAME"),
     version = env!("CARGO_PKG_VERSION"),
     about = env!("CARGO_PKG_DESCRIPTION"),
     long_about = LONG_ABOUT
