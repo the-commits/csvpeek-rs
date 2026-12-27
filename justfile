@@ -20,9 +20,9 @@ default:
 version:
     @cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version'
 
-# The changelog section of a version.
+# The changelog section of a version. A version without one is an error.
 notes version:
-    @awk -v head="## [{{ version }}] " 'index($0, "## ") == 1 || /^\[.*\]: / { on = index($0, head) == 1; next } on' CHANGELOG.md | sed '/./,$!d' | grep .
+    @awk -v head="## [{{ version }}] " 'index($0, "## ") == 1 || /^\[.*\]: / { on = index($0, head) == 1; next } on { if (/./) found = 1; if (found) print } END { exit !found }' CHANGELOG.md
 
 # Whether crates.io has a version: true or false. A failed lookup is an error.
 published version:
@@ -72,9 +72,12 @@ pack target name:
     just check-traces "$staging/$folder"
     archive="$PWD/{{ dist }}/$folder"
     cd "$staging"
+    # The archive must not name the user who built it.
+    if tar --version | grep -q GNU; then owner=(--owner=0 --group=0 --numeric-owner)
+    else owner=(--uid 0 --gid 0 --uname "" --gname ""); fi
     case "{{ name }}" in
         windows-*) 7z a -bso0 "$archive.zip" "$folder" ;;
-        *) tar -czf "$archive.tar.gz" "$folder" ;;
+        *) tar -czf "$archive.tar.gz" "${owner[@]}" "$folder" ;;
     esac
 
 # Fails if files hold an e-mail address or the path of a home directory.
