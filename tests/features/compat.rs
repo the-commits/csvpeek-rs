@@ -5,7 +5,7 @@
 //! To check the marks, install 0.1.1 and point `CSVPEEK_RS_0_1_1` at its binary:
 //! every unmarked case must then pass with it, and every marked one must not.
 
-use crate::common::{bin, write, TIMEOUT};
+use crate::common::{bin, native, write, TIMEOUT};
 use tempfile::tempdir;
 
 const PUBLISHED: &str = "CSVPEEK_RS_0_1_1";
@@ -102,6 +102,7 @@ fn expect(output: Output, filter: Filter, columns: Columns, source: Source) -> E
     let (filter_args, conditions, hits) = filter;
     let (column_args, names, shown) = columns;
     let (_, _, intro, place) = source;
+    let intro = native(intro);
     let filtered = !filter_args.is_empty();
     let random = |before: String| {
         Expect::Prints(shown.iter().map(|row| format!("{before}{row}\n")).collect())

@@ -1,263 +1,130 @@
-name: csvpeek-rs CI & Release
+name: CI
 
 on:
   push:
-    branches: [ "main", "develop" ]
-    tags:
-      - '[0-9]+.[0-9]+.[0-9]+'
+    branches: [main, develop]
   pull_request:
-    branches: [ "main", "develop" ]
+    branches: [main, develop]
+  # release.yml runs the same checks before it builds anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_DENY: 0.22.3
+  CARGO_LLVM_COV: 0.9.4
 
+# rust-toolchain.toml chooses the Rust version; `rustup toolchain install` reads it.
 jobs:
-  test_suite:
-    name: Run All Tests
-    runs-on: ubuntu-latest
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: stable
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-      - name: Run tests (unit & integration)
-        run: cargo test --verbose --locked --all-features
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
 
   lint:
-    name: Format & Clippy
+    name: Format and clippy
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --check
-      - name: Clippy (warnings are errors)
-        run: cargo clippy --locked --all-targets -- -D warnings
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
   coverage:
     name: Coverage (100% required)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: stable
-          components: llvm-tools-preview
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Coverage gate (lines, regions, functions at 100%)
-        run: cargo cov
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-llvm-cov@${{ env.CARGO_LLVM_COV }}
+      - run: cargo cov
 
-  build_linux_windows:
-    name: Build Linux & Windows
+  minimum-rust:
+    name: Oldest supported Rust
     runs-on: ubuntu-latest
-    needs: [test_suite, lint, coverage]
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Compute ref slug
-        run: echo "REF_SLUG=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: stable
-      - name: Add rustup targets for cross
+          persist-credentials: false
+      - name: Check with the rust-version of Cargo.toml
+        # The explicit version wins over rust-toolchain.toml.
         run: |
-          rustup target add x86_64-unknown-linux-gnu
-          rustup target add x86_64-pc-windows-gnu
-      - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross --branch main
-      - name: Make compile script executable
-        run: chmod +x compile-all-platforms.sh
-      - name: Run compile script (builds Linux & Windows, creates packed/unpacked Win)
-        run: ./compile-all-platforms.sh
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --locked --bins
 
-      - name: Prepare Linux Artifact
-        run: |
-          cd releases/linux-x86_64
-          tar -czvf ../../csvpeek-rs-${{ env.REF_SLUG }}-linux-x86_64.tar.gz csvpeek-rs
-          cd ../..
-      - uses: actions/upload-artifact@v4
-        with:
-          name: csvpeek-rs-linux-x86_64
-          path: csvpeek-rs-${{ env.REF_SLUG }}-linux-x86_64.tar.gz
-
-      - name: Prepare Windows Unpacked Artifact
-        run: |
-          cd releases/windows-x86_64/unpacked
-          zip -j ../../../csvpeek-rs-${{ env.REF_SLUG }}-windows-x86_64-unpacked.zip csvpeek-rs.exe
-          cd ../../..
-      - uses: actions/upload-artifact@v4
-        with:
-          name: csvpeek-rs-windows-x86_64-unpacked
-          path: csvpeek-rs-${{ env.REF_SLUG }}-windows-x86_64-unpacked.zip
-      
-      - name: Prepare Windows Packed Artifact
-        run: |
-          cd releases/windows-x86_64/packed
-          zip -j ../../../csvpeek-rs-${{ env.REF_SLUG }}-windows-x86_64-packed.zip csvpeek-rs.exe
-          cd ../../..
-      - uses: actions/upload-artifact@v4
-        with:
-          name: csvpeek-rs-windows-x86_64-packed
-          path: csvpeek-rs-${{ env.REF_SLUG }}-windows-x86_64-packed.zip
-
-  build_macos_intel:
-      name: Build & Test macOS (Intel x86_64)
-      runs-on: macos-latest 
-      needs: [test_suite, lint, coverage]
-      steps:
-        - name: Checkout code
-          uses: actions/checkout@v4
-
-        - name: Compute ref slug
-          run: echo "REF_SLUG=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
-
-        - name: Install Rust toolchain
-          uses: dtolnay/rust-toolchain@stable
-          with:
-            toolchain: stable
-
-        - name: Cache Cargo dependencies
-          uses: Swatinem/rust-cache@v2
-
-        - name: Add rustup target for Intel macOS
-          run: rustup target add x86_64-apple-darwin
-
-        - name: Build macOS (Intel)
-          run: cargo build --verbose --locked --release --target x86_64-apple-darwin
-
-        - name: Prepare macOS Intel artifact
-          run: |
-            mkdir -p staging/macos-intel
-            cp target/x86_64-apple-darwin/release/csvpeek-rs staging/macos-intel/
-            tar -czvf csvpeek-rs-${{ env.REF_SLUG }}-macos-x86_64.tar.gz -C staging/macos-intel .
-        - name: Upload macOS Intel Artifact
-          uses: actions/upload-artifact@v4
-          with:
-            name: csvpeek-rs-macos-x86_64
-            path: csvpeek-rs-${{ env.REF_SLUG }}-macos-x86_64.tar.gz
-
-  build_macos_arm:
-    name: Build macOS (Apple Silicon aarch64)
-    runs-on: macos-latest 
-    needs: [test_suite, lint, coverage]
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Compute ref slug
-        run: echo "REF_SLUG=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-      - name: Add rustup target for Apple Silicon
-        run: rustup target add aarch64-apple-darwin
-      - name: Build macOS (Apple Silicon)
-        run: cargo build --verbose --locked --release --target aarch64-apple-darwin
-      - name: Test macOS (Apple Silicon)
-        run: cargo test --verbose --locked --release --target aarch64-apple-darwin
-      - name: Prepare macOS ARM artifact
-        run: |
-          mkdir -p staging/macos-arm
-          cp target/aarch64-apple-darwin/release/csvpeek-rs staging/macos-arm/
-          tar -czvf csvpeek-rs-${{ env.REF_SLUG }}-macos-aarch64.tar.gz -C staging/macos-arm .
-      - name: Upload macOS ARM Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: csvpeek-rs-macos-aarch64
-          path: csvpeek-rs-${{ env.REF_SLUG }}-macos-aarch64.tar.gz
-  create_github_release:
-    name: Create GitHub Release & Upload Assets
-    needs: [build_linux_windows, build_macos_intel, build_macos_arm] 
+  dependencies:
+    name: Vulnerabilities and licences
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    permissions:
-      contents: write
     steps:
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: release-artifacts 
-      
-      - name: List downloaded artifacts (for debugging)
-        run: ls -R release-artifacts
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-deny@${{ env.CARGO_DENY }}
+      - run: cargo deny --locked check
 
-      - name: Create Release and Upload Assets
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          prerelease: false
-          fail_on_unmatched_files: true
-          files: |
-            release-artifacts/csvpeek-rs-linux-x86_64/csvpeek-rs-*-linux-x86_64.tar.gz
-            release-artifacts/csvpeek-rs-windows-x86_64-unpacked/csvpeek-rs-*-windows-x86_64-unpacked.zip
-            release-artifacts/csvpeek-rs-windows-x86_64-packed/csvpeek-rs-*-windows-x86_64-packed.zip
-            release-artifacts/csvpeek-rs-macos-x86_64/csvpeek-rs-*-macos-x86_64.tar.gz
-            release-artifacts/csvpeek-rs-macos-aarch64/csvpeek-rs-*-macos-aarch64.tar.gz
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  publish_crate:
-    name: Publish to Crates.io
-    needs: [test_suite, lint, coverage]
+  package:
+    name: Package for crates.io
     runs-on: ubuntu-latest
-    if: |
-      github.event_name == 'push' &&
-      startsWith(github.ref, 'refs/tags/') &&
-      (
-        !startsWith(github.ref_name, 'v') && contains(github.ref_name, '.') && !contains(github.ref_name, '-')
-      ) &&
-      github.repository == 'the-commits/csvpeek-rs'
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: stable
-      - name: Verify crate version matches Git tag
-        run: |
-          TAG_VERSION="${{ github.ref_name }}"
-          CARGO_VERSION=$(grep '^version *=' Cargo.toml | head -n 1 | cut -d '"' -f 2)
-          echo "Git tag version: $TAG_VERSION"
-          echo "Cargo.toml version: $CARGO_VERSION"
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "Error: Git tag '$TAG_VERSION' does not match crate version in Cargo.toml '$CARGO_VERSION'."
-            exit 1
-          fi
-          echo "CARGO_VERSION=$CARGO_VERSION" >> $GITHUB_ENV
-          echo "Version check passed."
-      - name: Check the crates.io index for this version
-        # The download address answers 302 for every version, also ones that do not
-        # exist. The index is what cargo reads. A failed lookup fails the job.
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo publish --dry-run --locked
+
+  # The only required check. GitHub counts a skipped job as passed, so this one always
+  # runs and accepts nothing but success.
+  ci:
+    name: ci
+    if: always()
+    needs: [test, lint, coverage, minimum-rust, dependencies, package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job succeeded
         env:
-          INDEX_URL: https://index.crates.io/cs/vp/csvpeek-rs
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          curl --fail --silent --show-error --retry 5 --output index.jsonl "$INDEX_URL"
-          EXISTS=$(jq --slurp --arg version "$CARGO_VERSION" 'any(.vers == $version)' index.jsonl)
-          echo "Version $CARGO_VERSION is on crates.io: $EXISTS"
-          echo "SKIP_PUBLISH=$EXISTS" >> "$GITHUB_ENV"
-      - name: Publish to crates.io
-        if: env.SKIP_PUBLISH == 'false'
-        env:
-          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-        run: |
-          echo "Publishing version ${{ env.CARGO_VERSION }} (${{ github.ref_name }}) to crates.io..."
-          cargo publish --token "${CRATES_IO_TOKEN}"
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ]; done
+
+  # Visible, but not required: macOS runners are sometimes scarce.
+  macos:
+    name: Test (macOS, not required)
+    if: github.event_name == 'pull_request'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked

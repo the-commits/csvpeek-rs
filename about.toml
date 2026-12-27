@@ -1,0 +1,12 @@
+# cargo about: the licence texts that go into every release archive.
+# The same list as in deny.toml.
+accepted = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "GPL-3.0-only",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

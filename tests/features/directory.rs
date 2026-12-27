@@ -1,6 +1,6 @@
 //! Directory and input robustness: no data may be dropped silently.
 
-use crate::common::{bin, lock, write};
+use crate::common::{bin, lock, native, write};
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
@@ -18,8 +18,10 @@ fn malformed_row_is_skipped_with_a_warning_and_exit_1() {
         .code(1)
         .stdout("1\n5\n8\n")
         .stderr(
-            predicate::str::contains("Warning: Skipping malformed record in './v.csv' at line 3")
-                .and(predicate::str::contains("1 malformed record(s) skipped")),
+            predicate::str::contains(native(
+                "Warning: Skipping malformed record in './v.csv' at line 3",
+            ))
+            .and(predicate::str::contains("1 malformed record(s) skipped")),
         );
 }
 
@@ -79,9 +81,9 @@ fn most_common_headers_win_over_a_stray_first_file() {
         .assert()
         .success()
         .stdout("1\n2\n3\n")
-        .stderr(predicate::str::contains(
+        .stderr(predicate::str::contains(native(
             "Warning: Headers in file './00_readme.csv' do not match main headers",
-        ));
+        )));
 }
 
 #[test]
@@ -273,6 +275,7 @@ fn directory_case(
     for name in files {
         progress.push_str(&format!("Processing file for data: ./{name}\n"));
     }
+    let progress = native(&progress);
     let random = |before: &str| -> Vec<String> {
         rows.iter().map(|row| format!("{before}{row}\n")).collect()
     };
@@ -325,7 +328,7 @@ fn directory_case(
     if bad_record {
         expected.push_str("Error: 1 malformed record(s) skipped; the output is incomplete.\n");
     }
-    assert_eq!(stderr, expected, "{at}");
+    assert_eq!(stderr, native(&expected), "{at}");
     assert_eq!(
         out.status.code(),
         Some(if bad_record || locked { 1 } else { 0 }),
@@ -359,7 +362,9 @@ fn a_file_that_vanishes_after_the_header_scan_is_lost_data() {
     assert!(text == "row\n".repeat(LINES), "{} bytes", text.len());
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.starts_with("Warning: Could not read CSV file './b.csv': Could not open './b.csv'"),
+        stderr.starts_with(&native(
+            "Warning: Could not read CSV file './b.csv': Could not open './b.csv'"
+        )),
         "{stderr}"
     );
     assert!(

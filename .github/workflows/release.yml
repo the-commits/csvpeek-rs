@@ -1,0 +1,211 @@
+# A tag X.Y.Z releases that version. Started by hand on main it is a rehearsal: it does
+# everything except to publish. A pull request that changes the files below only checks
+# the version lookup and builds the archives. Every job can be run again.
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - about.hbs
+      - about.toml
+      - justfile
+      - rust-toolchain.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_ABOUT: 0.9.3
+  JUST: 1.60.0
+
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: just@${{ env.JUST }}
+      - name: Look the version up on crates.io
+        run: just published "$(just version)"
+      - run: just check-package
+      - name: The version is ready
+        if: github.event_name != 'pull_request'
+        run: just check-version
+      - name: The tag is right
+        if: github.event_name == 'push'
+        run: just check-tag "$GITHUB_REF_NAME"
+      - name: A rehearsal runs on main
+        if: github.event_name == 'workflow_dispatch'
+        run: '[ "$GITHUB_REF" = refs/heads/main ]'
+
+  test:
+    name: Test
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/rust.yml
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: [check, test]
+    # `test` is skipped on pull requests, where CI runs the tests.
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      (needs.test.result == 'success' || github.event_name == 'pull_request')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { name: macos-aarch64, target: aarch64-apple-darwin, os: macos-latest }
+          - { name: macos-x86_64, target: x86_64-apple-darwin, os: macos-15-intel }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup target add ${{ matrix.target }}
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: just@${{ env.JUST }},cargo-about@${{ env.CARGO_ABOUT }}
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: just pack ${{ matrix.target }} ${{ matrix.name }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    name: Draft the GitHub release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: just@${{ env.JUST }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - run: just sums
+      - name: Create or update the draft
+        # A release that is already public is not touched.
+        run: |
+          just notes "$GITHUB_REF_NAME" > notes.md
+          state=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft || echo none)
+          case "$state" in
+            none) gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md ;;
+            true) gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md ;;
+          esac
+          if [ "$state" != false ]; then gh release upload "$GITHUB_REF_NAME" --clobber dist/*; fi
+      - name: The release holds every file, undamaged
+        run: |
+          mkdir uploaded
+          gh release download "$GITHUB_REF_NAME" --dir uploaded
+          diff <(ls dist) <(ls uploaded)
+          cd uploaded && sha256sum --check --strict SHA256SUMS
+
+  publish:
+    name: Publish to crates.io
+    if: github.event_name == 'push'
+    needs: draft
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: just@${{ env.JUST }}
+      # A token that lasts minutes. Nothing is compiled while it exists.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - run: just publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  public:
+    name: Make the GitHub release public
+    if: github.event_name == 'push'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  rehearsal:
+    name: Rehearse the release
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: just@${{ env.JUST }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - run: just sums
+      - name: Create a draft and delete it again
+        run: |
+          name="rehearsal-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          just notes "$(just version)" > notes.md
+          id=$(gh api "repos/$GH_REPO/releases" -f tag_name="$name" -f name="$name" -F draft=true -F body=@notes.md --jq .id)
+          trap 'gh api --method DELETE "repos/$GH_REPO/releases/$id"' EXIT
+          gh release upload "$name" dist/*
+          [ "$(gh api "repos/$GH_REPO/releases/$id/assets" --jq length)" = "$(ls dist | wc -l)" ]
+      # crates.io hands out a token only if trusted publishing is set up. It is not used.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
