@@ -72,6 +72,23 @@ Behaviour that spans files:
 - `tests/cli_tests.rs`: the original CLI tests. They assert exact output text, so wording changes break them on purpose.
 - Unit tests sit next to the code.
 
-## Release
+## Versions
 
-CI (`.github/workflows/rust.yml`) runs tests, rustfmt and clippy, and the coverage gate. Builds and publishing depend on all three. Pushing a tag `X.Y.Z` (no `v`, no suffix) that equals `version` in `Cargo.toml` creates a draft GitHub release and publishes to crates.io. Versions that are already published are skipped.
+The project follows [Semantic Versioning 2.0.0](https://semver.org/).
+
+- The public interface is the flags, the exit codes and standard output. The wording on stderr, speed and any library API are not part of it.
+- Before 1.0.0, a breaking change or a new feature raises MINOR and a compatible fix raises PATCH. From 1.0.0, a breaking change raises MAJOR.
+- `version` in `Cargo.toml` is the only source. Between releases it is the next version with the suffix `-dev`, which is never tagged or published.
+- Every pull request adds its user-visible changes to `[Unreleased]` in `CHANGELOG.md`, compared with the last *published* version.
+- `tests/version.rs` checks that `Cargo.toml`, `Cargo.lock` and the changelog agree.
+- A published version never changes. A mistake is fixed in a new version.
+
+## Branches and release
+
+- `feature/...` goes to `develop` as a squash commit. `develop` goes to `main` as a merge commit. `main` holds only what is released.
+- There is no beta step: a version is released when it is finished and green, and the owner has said yes to the tag.
+- A hotfix branches from `main`, sets the next PATCH version itself, is tagged on `main` and is then merged into `develop`.
+- The release pull request removes `-dev` and dates the changelog. The first pull request after a release sets the next `-dev`.
+- Tags are annotated and signed: `X.Y.Z`, no `v`. The GitHub release has the same title.
+
+CI (`.github/workflows/rust.yml`) runs tests, rustfmt and clippy, and the coverage gate. Builds and publishing depend on all three. A tag that equals `version` in `Cargo.toml` creates a draft GitHub release and publishes to crates.io. A version that the crates.io index already lists is skipped.

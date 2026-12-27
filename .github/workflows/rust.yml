@@ -2,11 +2,11 @@ name: csvpeek-rs CI & Release
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "develop" ]
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "develop" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -244,17 +244,16 @@ jobs:
           fi
           echo "CARGO_VERSION=$CARGO_VERSION" >> $GITHUB_ENV
           echo "Version check passed."
-      - name: Check if crate version already exists
+      - name: Check the crates.io index for this version
+        # The download address answers 302 for every version, also ones that do not
+        # exist. The index is what cargo reads. A failed lookup fails the job.
+        env:
+          INDEX_URL: https://index.crates.io/cs/vp/csvpeek-rs
         run: |
-          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            "https://crates.io/api/v1/crates/csvpeek-rs/${{ env.CARGO_VERSION }}/download")
-          if [ "$HTTP_STATUS" -eq 302 ] || [ "$HTTP_STATUS" -eq 200 ]; then
-            echo "Version ${{ env.CARGO_VERSION }} of csvpeek-rs already exists on crates.io. Skipping publish."
-            echo "SKIP_PUBLISH=true" >> $GITHUB_ENV
-          else
-            echo "Version ${{ env.CARGO_VERSION }} of csvpeek-rs does not appear to exist. Proceeding with publish."
-            echo "SKIP_PUBLISH=false" >> $GITHUB_ENV
-          fi
+          curl --fail --silent --show-error --retry 5 --output index.jsonl "$INDEX_URL"
+          EXISTS=$(jq --slurp --arg version "$CARGO_VERSION" 'any(.vers == $version)' index.jsonl)
+          echo "Version $CARGO_VERSION is on crates.io: $EXISTS"
+          echo "SKIP_PUBLISH=$EXISTS" >> "$GITHUB_ENV"
       - name: Publish to crates.io
         if: env.SKIP_PUBLISH == 'false'
         env:
