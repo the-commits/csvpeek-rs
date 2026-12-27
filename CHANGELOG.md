@@ -37,6 +37,8 @@ Everything here is compared with the published version 0.1.1.
 - **Breaking:** tabs and line breaks inside fields are written as `\t`, `\n` and `\r`, so
   that every record stays on one line.
 - **Breaking:** `-f` and `-d` can no longer be combined.
+- `NaN`, `inf` and `infinity` are text in filters, not numbers.
+- Tabs and line breaks in column names are escaped by `--headers` too.
 - An unknown column is an error also when the input has no records.
 - Warnings, and errors about columns, are written with `--raw` too.
 

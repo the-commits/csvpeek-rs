@@ -84,7 +84,8 @@ pub struct FilterCondition {
     pub value: String,
     /// The value's canonical caseless form, used for text comparisons.
     folded: String,
-    /// The value as a number, when it is one; ordering then needs a numeric cell.
+    /// The value as a number, when it is one; every operator except `!=` then needs a
+    /// numeric cell.
     number: Option<Number>,
 }
 

@@ -42,7 +42,7 @@ Binary-only crate (no `lib.rs`) with DDD layers:
 - `infrastructure/`: streaming input.
   - A `Source` is headers, the input already lost (`skipped`) and a lazy `RecordIter`. All input is `Box<dyn Read>`, decoded by `encoding_rs_io` (BOM sniffing, or `--encoding`), parsed with `csv::Trim::All` as `ByteRecord`s and converted lossily to UTF-8.
   - Directory mode reads only the header rows up front. It picks the headers shared by most files (a tie goes to the file that sorts first) unless `-m` is given, then streams records from the matching files.
-  - A record with the wrong field count comes out as a `Skipped` error (kind `Record`) in the record stream. A directory file that cannot be read is a `Skipped` (kind `File`) in `Source::skipped`, or in the stream if it vanishes after the header scan. `run` reports both in every mode, `--headers` too. Every other error is fatal. Fields are trimmed, even inside quotes.
+  - A record with the wrong field count comes out as a `Skipped` error (kind `Record`) in the record stream. A directory file that cannot be read is a `Skipped` (kind `File`) in `Source::skipped`, or in the stream if it vanishes after the header scan. Files found unreadable during the header scan are reported in every mode, `--headers` too; malformed records and files that vanish later only when records are read. Every other error is fatal. Fields are trimmed, even inside quotes.
   - Progress and warnings go to the injected writers of a `Reporter`.
 - `application/`: use cases. These resolve columns, validate filters, apply `matches_all` (AND) and pick a random row.
 - `presentation/`:
