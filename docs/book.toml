@@ -1,0 +1,14 @@
+[book]
+title = "csvpeek-rs"
+description = "List, filter and sample CSV data from files, directories and stdin."
+language = "en"
+
+[build]
+build-dir = "../target/site"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/the-commits/csvpeek-rs"
+edit-url-template = "https://github.com/the-commits/csvpeek-rs/edit/develop/docs/{path}"
+site-url = "/csvpeek-rs/"
+no-section-label = true

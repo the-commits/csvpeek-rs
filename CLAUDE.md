@@ -28,6 +28,7 @@ cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
 cargo deny --locked check                   # vulnerabilities and licences (needs cargo-deny)
 just                                        # lists the release tasks (needs just, cargo-about)
 just pack x86_64-unknown-linux-musl linux-x86_64   # one release archive, into dist/
+just site                                   # guide and API pages, into target/site (needs mdbook)
 just bench OTHER_BINARY                     # speed and memory against another build (needs hyperfine 2)
 ```
 
@@ -75,8 +76,14 @@ Behaviour that spans files:
 - `tests/features/`: the feature matrices (`reading`, `filtering`, `directory`, `output`, `encoding`). All but `directory` use the multi-script fixture in `tests/common/mod.rs`: Chinese, Japanese, Korean, Cyrillic, Greek, Arabic, Hebrew, Thai, Devanagari, Swedish, German, emoji and combining marks. `encoding` round-trips every WHATWG encoding.
 - `tests/cli_tests.rs`: the original CLI tests. They assert exact output text, so wording changes break them on purpose.
 - `tests/features/compat.rs` freezes the command lines from before 0.2.0 and marks where the published 0.1.1 differs. Change it only together with a changelog entry.
+- `tests/docs.rs` runs every `console` block in `README.md` and `docs/src/` on the files in `docs/examples/`, and checks links, flags and the length of README and this file.
 - Unit tests sit next to the code.
 - Tests also run on Windows and as the superuser: write expected paths through `common::native`, and take read permission away with `lock`, which tells whether it worked.
+
+## Documentation
+
+- `README.md`: the essentials, at most 80 lines. Everything else goes into the guide in `docs/src/` (mdBook), which is published on GitHub Pages with the API pages under `api/`.
+- A pull request that changes behaviour also changes `--help`, the guide page it concerns and, for a flag, `docs/src/options.md`.
 
 ## Versions
 
@@ -99,8 +106,8 @@ The project follows [Semantic Versioning 2.0.0](https://semver.org/).
 
 ## CI
 
-- `rust.yml` tests on Linux and Windows and runs the lints, the coverage gate, the oldest Rust, cargo-deny and a dry-run package. The job `ci` needs all of them and is the only required check. macOS is tested on pull requests, but not required.
-- `release.yml` runs on a tag: check, test, build, draft release, crates.io, release made public. Everything that can fail comes before the upload, and every job can be run again. Started by hand on `main`, it is a rehearsal that publishes nothing.
+- `rust.yml` tests on Linux and Windows and runs the lints, the coverage gate, the oldest Rust, cargo-deny, a dry-run package and the guide. The job `ci` needs all of them and is the only required check. macOS is tested on pull requests, but not required.
+- `release.yml` runs on a tag: check, test, build, draft release, crates.io, release made public, guide published. Everything that can fail comes before the upload, and every job can be run again. Started by hand on `main`, it is a rehearsal that publishes nothing.
 - crates.io gets a short-lived token through trusted publishing. No token is stored.
 - Actions are pinned by commit, tools by version in `env`. Dependabot proposes updates to `develop`.
 - Published files must not contain e-mail addresses or home directory paths: `just check-traces`.

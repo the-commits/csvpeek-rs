@@ -19,6 +19,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_DENY: 0.22.3
   CARGO_LLVM_COV: 0.9.4
+  JUST: 1.60.0
+  MDBOOK: 0.5.4
 
 # rust-toolchain.toml chooses the Rust version; `rustup toolchain install` reads it.
 jobs:
@@ -101,12 +103,26 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo publish --dry-run --locked
 
+  site:
+    name: Guide and API pages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: just@${{ env.JUST }},mdbook@${{ env.MDBOOK }}
+      - run: just site
+
   # The only required check. GitHub counts a skipped job as passed, so this one always
   # runs and accepts nothing but success.
   ci:
     name: ci
     if: always()
-    needs: [test, lint, coverage, minimum-rust, dependencies, package]
+    needs: [test, lint, coverage, minimum-rust, dependencies, package, site]
     runs-on: ubuntu-latest
     steps:
       - name: Every job succeeded

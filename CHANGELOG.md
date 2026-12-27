@@ -19,6 +19,9 @@ Everything here is compared with the published version 0.1.1.
 - Input is read as a stream, so `--list --raw` uses the same memory whatever the size
   of the input.
 
+- A [guide](https://the-commits.github.io/csvpeek-rs/) with tested examples. `--help` is
+  shorter and lists the exit codes.
+
 ### Changed
 
 - **Breaking:** `=` and `!=` compare numbers when the filter value is a number.
