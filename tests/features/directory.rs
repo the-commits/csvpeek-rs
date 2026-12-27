@@ -1,7 +1,9 @@
 //! Directory and input robustness: no data may be dropped silently.
 
-use crate::common::{bin, write};
+use crate::common::{bin, lock, write};
 use predicates::prelude::*;
+use std::io::{BufRead, BufReader, Read};
+use std::process::Stdio;
 use tempfile::tempdir;
 
 #[test]
@@ -149,7 +151,7 @@ fn spaces_around_fields_and_column_names_are_ignored() {
 // ---------------------------------------------------------------------------
 // Matrix: extension case of the data files x position of a stray file with other
 // headers x --main-header-file choice x a malformed row in the second data file x
-// an unreadable file x output mode (records with --list --raw, or --headers).
+// an unreadable file x output mode.
 
 #[derive(Clone, Copy, Debug)]
 enum Main {
@@ -158,16 +160,38 @@ enum Main {
     StrayFile,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Output {
+    Random,
+    RandomRaw,
+    Numbered,
+    RawList,
+    Headers,
+}
+
 #[test]
 fn every_directory_layout_combination() {
+    let probe = tempdir().unwrap();
+    write(probe.path(), "probe", "");
+    let can_lock = lock(&probe.path().join("probe"));
     let mut runs = 0;
     for ext in ["csv", "CSV", "Csv"] {
         for stray in ["00_stray.csv", "zz_stray.csv"] {
             for main in [Main::Majority, Main::DataFile, Main::StrayFile] {
                 for malformed in [false, true] {
                     for locked in [false, true] {
-                        for headers in [false, true] {
-                            directory_case(ext, stray, main, malformed, locked, headers);
+                        for output in [
+                            Output::Random,
+                            Output::RandomRaw,
+                            Output::Numbered,
+                            Output::RawList,
+                            Output::Headers,
+                        ] {
+                            // The superuser can read every file.
+                            if locked && !can_lock {
+                                continue;
+                            }
+                            directory_case(ext, stray, main, malformed, locked, output);
                             runs += 1;
                         }
                     }
@@ -175,7 +199,7 @@ fn every_directory_layout_combination() {
             }
         }
     }
-    assert_eq!(runs, 3 * 2 * 3 * 2 * 2 * 2);
+    assert_eq!(runs, if can_lock { 360 } else { 180 });
 }
 
 fn directory_case(
@@ -184,7 +208,7 @@ fn directory_case(
     main: Main,
     malformed: bool,
     locked: bool,
-    headers: bool,
+    output: Output,
 ) {
     let dir = tempdir().unwrap();
     let (d1, d2) = (format!("d1.{ext}"), format!("d2.{ext}"));
@@ -196,71 +220,108 @@ fn directory_case(
     };
     write(dir.path(), &d2, body);
     write(dir.path(), stray, "Z\nz\n");
+    let mut files = vec![d1.as_str(), d2.as_str(), stray];
     if locked {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.path().join("c_locked.csv");
-        std::fs::write(&path, "A,B\nlost,0\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        write(dir.path(), "c_locked.csv", "A,B\nlost,0\n");
+        lock(&dir.path().join("c_locked.csv"));
+        files.push("c_locked.csv");
     }
+    files.sort();
 
+    let main_file = match main {
+        Main::Majority => None,
+        Main::DataFile => Some(d1.as_str()),
+        Main::StrayFile => Some(stray),
+    };
     let mut cmd = bin();
     cmd.current_dir(dir.path()).args(["-d", "."]);
-    if headers {
-        cmd.arg("--headers");
-    } else {
-        cmd.args(["--list", "--raw"]);
-    }
-    match main {
-        Main::Majority => &mut cmd,
-        Main::DataFile => cmd.args(["-m", &d1]),
-        Main::StrayFile => cmd.args(["-m", stray]),
+    match output {
+        Output::Random => &mut cmd,
+        Output::RandomRaw => cmd.arg("--raw"),
+        Output::Numbered => cmd.arg("--list"),
+        Output::RawList => cmd.args(["--list", "--raw"]),
+        Output::Headers => cmd.arg("--headers"),
     };
+    if let Some(name) = main_file {
+        cmd.args(["-m", name]);
+    }
     let out = cmd.output().unwrap();
     let (stdout, stderr) = (
         String::from_utf8(out.stdout).unwrap(),
         String::from_utf8(out.stderr).unwrap(),
     );
     let at =
-        format!("{ext}/{stray}/{main:?}/malformed={malformed}/locked={locked}/headers={headers}");
-    let lost_file = if locked {
-        "Warning: Could not read CSV file './c_locked.csv': Could not open './c_locked.csv': \
-         Permission denied (os error 13). Skipping.\n"
-    } else {
-        ""
-    };
-    let files_summary = if locked {
-        "Error: 1 unreadable file(s) skipped; the output is incomplete.\n"
-    } else {
-        ""
-    };
+        format!("{ext}/{stray}/{main:?}/malformed={malformed}/locked={locked}/output={output:?}");
     let skipped = |name: &str| {
         format!("Warning: Headers in file './{name}' do not match main headers. Skipping records from this file.\n")
     };
 
     // What the main headers select: the stray file alone, or the two data files.
-    let (mismatched, header_rows, data_rows) = match main {
-        Main::StrayFile => (format!("{}{}", skipped(&d1), skipped(&d2)), "Z\n", "z\n"),
-        _ => (skipped(stray), "A\nB\n", "α\nβ\nγ\nδ\n"),
+    let (mismatched, headers, rows): (String, &[&str], &[&str]) = match main {
+        Main::StrayFile => (skipped(&d1) + &skipped(&d2), &["Z"], &["z"]),
+        _ => (skipped(stray), &["A", "B"], &["α", "β", "γ", "δ"]),
     };
-    // The malformed row is only met when the records of the data files are read.
-    let bad_record = malformed && !headers && !matches!(main, Main::StrayFile);
+
+    // The progress lines name the chosen headers and every file, in sorted order.
+    let mut progress = String::new();
+    if let Some(name) = main_file {
+        progress.push_str(&format!(
+            "Attempting to set main headers from specified file: ./{name}\n"
+        ));
+    }
+    progress.push_str(&format!("Main headers: {}\n", headers.join(", ")));
+    for name in files {
+        progress.push_str(&format!("Processing file for data: ./{name}\n"));
+    }
+    let random = |before: &str| -> Vec<String> {
+        rows.iter().map(|row| format!("{before}{row}\n")).collect()
+    };
+    let choices = match output {
+        Output::Random => random(&format!(
+            "{progress}Random entry (from column(s) '{}' in directory '.'): ",
+            headers[0]
+        )),
+        Output::RandomRaw => random(""),
+        Output::RawList => vec![random("").concat()],
+        Output::Headers => vec![format!("{}\n", headers.join("\n"))],
+        Output::Numbered => {
+            let mut text = format!(
+                "{progress}List from directory '.' (displaying column(s): {})\n\
+                 Number of entries: {}\n",
+                headers[0],
+                rows.len()
+            );
+            for (n, row) in rows.iter().enumerate() {
+                text.push_str(&format!("{}. {row}\n", n + 1));
+            }
+            vec![text]
+        }
+    };
+    assert!(
+        choices.contains(&stdout),
+        "{at}: {stdout}\nnot in {choices:#?}"
+    );
 
     // Order on stderr: header mismatches found while scanning, then each unreadable
     // file, then each malformed record as the stream reaches it, then one summary
     // line per kind. An unreadable file is lost data in every mode, --headers too.
-    assert_eq!(
-        stdout,
-        if headers { header_rows } else { data_rows },
-        "{at}"
-    );
+    // The malformed row is only met when the records of the data files are read.
+    let bad_record = malformed && output != Output::Headers && !matches!(main, Main::StrayFile);
     let mut expected = mismatched;
-    expected.push_str(lost_file);
+    if locked {
+        expected.push_str(
+            "Warning: Could not read CSV file './c_locked.csv': Could not open './c_locked.csv': \
+             Permission denied (os error 13). Skipping.\n",
+        );
+    }
     if bad_record {
         expected.push_str(&format!(
             "Warning: Skipping malformed record in './{d2}' at line 3: found 3 field(s), expected 2.\n"
         ));
     }
-    expected.push_str(files_summary);
+    if locked {
+        expected.push_str("Error: 1 unreadable file(s) skipped; the output is incomplete.\n");
+    }
     if bad_record {
         expected.push_str("Error: 1 malformed record(s) skipped; the output is incomplete.\n");
     }
@@ -269,6 +330,41 @@ fn directory_case(
         out.status.code(),
         Some(if bad_record || locked { 1 } else { 0 }),
         "{at}"
+    );
+}
+
+/// The header rows are read first and the records later, so a file can go away in
+/// between. The first file is larger than the pipe, so the program waits there until
+/// this test has removed the second one.
+#[test]
+fn a_file_that_vanishes_after_the_header_scan_is_lost_data() {
+    const LINES: usize = 200_000;
+    let dir = tempdir().unwrap();
+    write(dir.path(), "a.csv", format!("A\n{}", "row\n".repeat(LINES)));
+    write(dir.path(), "b.csv", "A\nlost\n");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_csvpeek-rs"))
+        .current_dir(dir.path())
+        .args(["-d", ".", "--list", "--raw"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut text = String::new();
+    stdout.read_line(&mut text).unwrap();
+    std::fs::remove_file(dir.path().join("b.csv")).unwrap();
+    stdout.read_to_string(&mut text).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(text == "row\n".repeat(LINES), "{} bytes", text.len());
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("Warning: Could not read CSV file './b.csv': Could not open './b.csv'"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.ends_with("Error: 1 unreadable file(s) skipped; the output is incomplete.\n"),
+        "{stderr}"
     );
 }
 

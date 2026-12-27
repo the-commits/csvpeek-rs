@@ -2,7 +2,9 @@
 
 use crate::common::{bin, scripts_csv, write, SCRIPTS};
 use predicates::prelude::*;
+use std::cmp::Ordering;
 use tempfile::tempdir;
+use unicode_normalization::UnicodeNormalization;
 
 fn list_raw(csv: &str, args: &[&str]) -> assert_cmd::assert::Assert {
     let dir = tempdir().unwrap();
@@ -141,7 +143,13 @@ fn angle_bracket_not_equal_is_rejected_with_a_hint() {
 // Matrix: every operator x every kind of filter value x every kind of cell.
 // The expected rows come from `reference`, an independent statement of the rules.
 
-const CELLS: [&str; 14] = [
+const CELLS: [&str; 20] = [
+    "a,b",
+    "say \"hi\"",
+    "two\nlines",
+    "e\u{301}cole",
+    "Öl",
+    "zebra",
     "1990",
     "2001",
     "9007199254740993",
@@ -157,7 +165,10 @@ const CELLS: [&str; 14] = [
     "inf",
     "-Infinity",
 ];
-const VALUES: [&str; 9] = [
+const VALUES: [&str; 12] = [
+    "",
+    "école",
+    "öl",
     "2000",
     "9007199254740992",
     "1.5",
@@ -168,13 +179,16 @@ const VALUES: [&str; 9] = [
     "nan",
     "Inf",
 ];
-const OPERATORS: [&str; 6] = ["=", "!=", "<", ">", "<=", ">="];
-
-#[derive(Clone, Copy)]
-enum Num {
-    Int(i128),
-    Float(f64),
+/// One row per cell, numbered. Every cell is quoted, so it may hold any character.
+fn cells_csv() -> String {
+    let mut csv = String::from("V,Id\n");
+    for (id, cell) in CELLS.iter().enumerate() {
+        csv.push_str(&format!("\"{}\",{id}\n", cell.replace('"', "\"\"")));
+    }
+    csv
 }
+
+const OPERATORS: [&str; 6] = ["=", "!=", "<", ">", "<=", ">="];
 
 /// A numeral: an optional sign, digits with at most one decimal point, then an
 /// optional exponent. Words such as "NaN" or "inf" are text, not numbers.
@@ -188,22 +202,38 @@ fn numeral(text: &str) -> bool {
         .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn number(text: &str) -> Option<Num> {
+/// A number as its digits: `0.DIGITS` times ten to the power `scale`, without zeros at
+/// either end. Zero has no digits. No machine number is involved, so nothing is rounded.
+struct Decimal {
+    negative: bool,
+    scale: i64,
+    digits: String,
+}
+
+fn number(text: &str) -> Option<Decimal> {
     if !numeral(text) {
         return None;
     }
-    text.parse::<i128>()
-        .map(Num::Int)
-        .ok()
-        .or_else(|| text.parse::<f64>().ok().map(Num::Float))
+    let unsigned = text.trim_start_matches(['+', '-']);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{whole}{fraction}");
+    let digits = all.trim_start_matches('0');
+    let leading_zeros = (all.len() - digits.len()) as i64;
+    Some(Decimal {
+        negative: text.starts_with('-') && !digits.is_empty(),
+        scale: whole.len() as i64 + exponent.parse::<i64>().unwrap() - leading_zeros,
+        digits: digits.trim_end_matches('0').to_string(),
+    })
 }
 
-fn order(a: Num, b: Num) -> Option<std::cmp::Ordering> {
-    match (a, b) {
-        (Num::Int(x), Num::Int(y)) => Some(x.cmp(&y)),
-        (Num::Int(x), Num::Float(y)) => (x as f64).partial_cmp(&y),
-        (Num::Float(x), Num::Int(y)) => x.partial_cmp(&(y as f64)),
-        (Num::Float(x), Num::Float(y)) => x.partial_cmp(&y),
+fn order(a: &Decimal, b: &Decimal) -> Ordering {
+    let size = |n: &Decimal| (!n.digits.is_empty()).then(|| (n.scale, n.digits.clone()));
+    match (a.negative, b.negative) {
+        (false, false) => size(a).cmp(&size(b)),
+        (true, true) => size(b).cmp(&size(a)),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
     }
 }
 
@@ -211,9 +241,10 @@ fn order(a: Num, b: Num) -> Option<std::cmp::Ordering> {
 /// value orders numbers only; a text value orders by case-folded text.
 fn reference(cell: &str, op: &str, value: &str) -> bool {
     let ordering = match number(value) {
-        Some(wanted) => number(cell).and_then(|have| order(have, wanted)),
+        Some(wanted) => number(cell).map(|have| order(&have, &wanted)),
         None => {
-            Some(caseless::default_case_fold_str(cell).cmp(&caseless::default_case_fold_str(value)))
+            let folded = |text: &str| caseless::default_case_fold_str(&text.nfd().to_string());
+            Some(folded(cell).cmp(&folded(value)))
         }
     };
     match op {
@@ -228,10 +259,7 @@ fn reference(cell: &str, op: &str, value: &str) -> bool {
 
 #[test]
 fn every_operator_with_every_value_and_cell_kind() {
-    let mut csv = String::from("V,Id\n");
-    for (id, cell) in CELLS.iter().enumerate() {
-        csv.push_str(&format!("{cell},{id}\n"));
-    }
+    let csv = cells_csv();
     let mut runs = 0;
     for op in OPERATORS {
         for value in VALUES {
@@ -248,7 +276,7 @@ fn every_operator_with_every_value_and_cell_kind() {
             runs += 1;
         }
     }
-    assert_eq!(runs, OPERATORS.len() * VALUES.len());
+    assert_eq!(runs, 72);
 }
 
 #[test]
@@ -275,13 +303,10 @@ fn passing(csv: &str, op: &str, value: &str) -> std::collections::BTreeSet<usize
 fn operators_are_mutually_consistent_for_every_value_and_cell() {
     // Properties that hold whatever the comparison rules are:
     // `=` is exactly `<=` and `>=`, `!=` is exactly not `=`, `<` and `>` never overlap.
-    let mut csv = String::from("V,Id\n");
-    for (id, cell) in CELLS.iter().enumerate() {
-        csv.push_str(&format!("{cell},{id}\n"));
-    }
+    let csv = cells_csv();
     let all: std::collections::BTreeSet<usize> = (0..CELLS.len()).collect();
     let mut runs = 0;
-    for value in VALUES.iter().chain(["1990.0", "BANANA", "Привет"].iter()) {
+    for value in VALUES.iter().chain(["-3e0", "BANANA", "Привет"].iter()) {
         let [eq, ne, lt, gt, le, ge] =
             ["=", "!=", "<", ">", "<=", ">="].map(|op| passing(&csv, op, value));
         let le_and_ge: std::collections::BTreeSet<usize> = le.intersection(&ge).copied().collect();
@@ -298,7 +323,7 @@ fn operators_are_mutually_consistent_for_every_value_and_cell() {
         );
         runs += 1;
     }
-    assert_eq!(runs, VALUES.len() + 3);
+    assert_eq!(runs, 15);
 }
 
 #[test]
@@ -318,4 +343,60 @@ fn text_ordering_ignores_letter_case_in_any_script() {
     list_raw(csv, &["-c", "Id", "--filter", "V<страсть"])
         .success()
         .stdout("0\n1\n");
+}
+
+/// The oracle itself, checked against orders that are plain to see.
+#[test]
+fn the_number_oracle_orders_known_numbers() {
+    let ascending = [
+        "-20",
+        "-3",
+        "-0.5",
+        "0",
+        "0.05",
+        "0.5",
+        "1",
+        "1.5",
+        "10",
+        "1e3",
+        "9007199254740993",
+    ];
+    for (i, a) in ascending.iter().enumerate() {
+        for (j, b) in ascending.iter().enumerate() {
+            let got = order(&number(a).unwrap(), &number(b).unwrap());
+            assert_eq!(got, i.cmp(&j), "{a} and {b}");
+        }
+    }
+    for (a, b) in [
+        ("0", "-0.0"),
+        ("1990", "+1990.00"),
+        ("0.5", "5e-1"),
+        ("007", "7"),
+    ] {
+        assert!(
+            order(&number(a).unwrap(), &number(b).unwrap()).is_eq(),
+            "{a} and {b}"
+        );
+    }
+    for word in ["", "NaN", "inf", "1e", "a1", "1.2.3", "--1"] {
+        assert!(number(word).is_none(), "{word}");
+    }
+}
+
+/// Text orders written down by hand, so that they do not depend on any library.
+/// An accented letter sorts with its base letter, not after z.
+#[test]
+fn text_order_of_accented_words() {
+    let csv = "V\nzebra\nÖl\nål\noak\népée\nedge\nПар\n";
+    for (filter, expected) in [
+        ("V<öl", "ål\noak\népée\nedge\n"),
+        ("V>=öl", "zebra\nÖl\nПар\n"),
+        ("V>edge", "zebra\nÖl\noak\népée\nПар\n"),
+        ("V<=ÅL", "ål\n"),
+        ("V=", ""),
+    ] {
+        list_raw(csv, &["--filter", filter])
+            .success()
+            .stdout(expected);
+    }
 }

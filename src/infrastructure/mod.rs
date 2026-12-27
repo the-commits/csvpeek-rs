@@ -318,8 +318,7 @@ fn main_headers_from_named(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::FailOn;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::{lock, FailOn};
     use tempfile::tempdir;
 
     const AUTO: ReadOptions = ReadOptions { encoding: None };
@@ -335,11 +334,11 @@ mod tests {
         source_from_reader(Box::new(bytes), "test", AUTO)
     }
 
-    /// A file that exists but cannot be opened (no read permission).
-    fn unreadable(dir: &Path, name: &str) {
+    /// A file without read permission. False if it can be read anyway (superuser).
+    fn unreadable(dir: &Path, name: &str) -> bool {
         let path = dir.join(name);
         fs::write(&path, "A\n1\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        lock(&path)
     }
 
     fn open_dir(dir: &Path, main: Option<&str>) -> (Result<Source>, String, String) {
@@ -461,7 +460,7 @@ mod tests {
     fn directory_reports_every_kind_of_skipped_file() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("0_empty.csv"), "").unwrap();
-        unreadable(dir.path(), "1_locked.csv");
+        let locked = unreadable(dir.path(), "1_locked.csv");
         fs::write(dir.path().join("2_good.csv"), "Ω\nα\n").unwrap();
         fs::write(dir.path().join("3_good.csv"), "Ω\nβ\n").unwrap();
         fs::write(dir.path().join("4_other.csv"), "Z\nz\n").unwrap();
@@ -471,16 +470,16 @@ mod tests {
         let source = result.unwrap();
         assert_eq!(source.headers, vec!["Ω"]);
         // The unreadable file is handed over as lost data before any record is read.
-        assert_eq!(source.skipped.len(), 1, "{:?}", source.skipped);
-        let lost = &source.skipped[0];
-        assert_eq!(lost.kind, SkipKind::File);
-        assert!(lost.message.contains("1_locked.csv'"), "{}", lost.message);
+        let lost: Vec<_> = source.skipped.iter().map(|s| s.kind).collect();
+        assert_eq!(lost, vec![SkipKind::File; usize::from(locked)]);
+        let messages: String = source.skipped.iter().map(|s| s.message.as_str()).collect();
+        assert_eq!(messages.contains("1_locked.csv'"), locked, "{messages}");
         let rows: Vec<String> = source.records.map(|r| r.unwrap()[0].to_string()).collect();
         assert_eq!(rows, ["α", "β"]);
         assert!(info.contains("Main headers: Ω"));
         assert!(info.contains("Processing file for data:"));
         assert!(warn.contains("0_empty.csv' is empty or has no headers"));
-        assert!(!warn.contains("1_locked.csv'"));
+        assert_eq!(warn.contains("1_locked.csv'"), !locked);
         assert!(warn.contains("4_other.csv' do not match main headers"));
         assert!(warn.contains("5_other.csv' do not match main headers"));
     }
@@ -511,14 +510,15 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.csv"), "A\n1\n").unwrap();
         fs::write(dir.path().join("empty.csv"), "").unwrap();
-        unreadable(dir.path(), "locked.csv");
-        let message = |name| format!("{:#}", open_dir(dir.path(), Some(name)).0.err().unwrap());
+        let locked = unreadable(dir.path(), "locked.csv");
+        let error = |name| open_dir(dir.path(), Some(name)).0.err();
+        let message = |name| error(name).map(|e| format!("{e:#}")).unwrap_or_default();
         assert!(message("missing.csv").contains("not found or is not a .csv file"));
         assert!(message("empty.csv").contains("is empty or has no headers"));
-        let locked = message("locked.csv");
-        assert!(locked.contains("Failed to load headers"), "{locked}");
+        let refused = message("locked.csv");
+        assert_eq!(refused.contains("Failed to load headers"), locked);
         // The operating system's reason survives, not only the outer context.
-        assert!(locked.contains("(os error 13)"), "{locked}");
+        assert_eq!(refused.contains("(os error 13)"), locked, "{refused}");
     }
 
     #[test]

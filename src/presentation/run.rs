@@ -510,12 +510,12 @@ mod tests {
 
     #[test]
     fn unreadable_directory_file_is_counted_and_exits_1() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.csv"), "A\n1\n").unwrap();
         let locked = dir.path().join("b.csv");
         std::fs::write(&locked, "A\n2\n").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // False for the superuser, who can read the file: then nothing is lost.
+        let lost = crate::test_support::lock(&locked);
         let path = dir.path().to_str().unwrap();
         // The lost file counts whether records are read or only the headers.
         for (mode, shown) in [(&["--list", "--raw"][..], "1\n"), (&["--headers"], "A\n")] {
@@ -525,16 +525,15 @@ mod tests {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = run(&args, Box::new(io::empty()), false, &mut out, &mut err).unwrap();
             let err = String::from_utf8(err).unwrap();
-            assert_eq!(code, 1, "{mode:?}");
-            assert_eq!(String::from_utf8(out).unwrap(), shown, "{mode:?}");
-            assert!(err.contains("Warning: Could not read CSV file '"), "{err}");
-            assert!(
-                err.ends_with("Error: 1 unreadable file(s) skipped; the output is incomplete.\n"),
-                "{err}"
-            );
+            assert_eq!(code, u8::from(lost), "{mode:?}");
+            assert!(out.starts_with(shown.as_bytes()), "{mode:?}");
+            let warning = "Warning: Could not read CSV file '";
+            assert_eq!(err.contains(warning), lost, "{err}");
+            let summary = "Error: 1 unreadable file(s) skipped; the output is incomplete.\n";
+            assert_eq!(err.ends_with(summary), lost, "{err}");
         }
         let failed = run_failing(&["-d", path, "--list"], "", false, "unreadable file(s)");
-        assert!(failed.is_err());
+        assert_eq!(failed.is_err(), lost);
     }
 
     #[test]

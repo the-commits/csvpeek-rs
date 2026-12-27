@@ -3,6 +3,14 @@
 use assert_cmd::Command;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
+
+#[path = "../../src/test_lock.rs"]
+mod lock;
+pub use lock::lock;
+
+/// No run may hang: a run that takes longer than this fails.
+pub const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Rows of (script name, word, uppercase form) covering many writing systems.
 /// The uppercase form is used by case-insensitivity tests; scripts without
@@ -37,5 +45,7 @@ pub fn write(dir: &Path, name: &str, contents: impl AsRef<[u8]>) {
 }
 
 pub fn bin() -> Command {
-    Command::cargo_bin(env!("CARGO_PKG_NAME")).expect("binary built")
+    let mut cmd = Command::cargo_bin(env!("CARGO_PKG_NAME")).expect("binary built");
+    cmd.timeout(TIMEOUT);
+    cmd
 }

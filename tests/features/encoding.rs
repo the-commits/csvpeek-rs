@@ -117,7 +117,7 @@ fn every_single_byte_encoding_round_trips_its_whole_upper_half() {
         round_trip(label, upper_half(encoding(label)));
         runs += 1;
     }
-    assert_eq!(runs, SINGLE_BYTE.len());
+    assert_eq!(runs, 29);
 }
 
 /// The fixture lists must name every WHATWG encoding except `replacement`,
@@ -147,7 +147,7 @@ fn every_multibyte_encoding_round_trips_the_words_it_can_encode() {
         round_trip(label, encodable_words(encoding(label)));
         runs += 1;
     }
-    assert_eq!(runs, MULTI_BYTE.len());
+    assert_eq!(runs, 7);
 }
 
 fn utf16(text: &str, big_endian: bool, bom: bool) -> Vec<u8> {
@@ -272,7 +272,7 @@ fn replacement_encoding_labels_are_rejected() {
             )));
         runs += 1;
     }
-    assert_eq!(runs, REPLACEMENT_LABELS.len());
+    assert_eq!(runs, 6);
 }
 
 #[test]
