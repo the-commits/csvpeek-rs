@@ -60,7 +60,8 @@ pack target name:
     checkout=$(native "$PWD")
     export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo"$'\x1f'"--remap-path-prefix=$checkout=/src"
     cargo build --release --locked --bins --target "{{ target }}"
-    program=$(ls target/{{ target }}/release/{{ package }}{,.exe} 2> /dev/null || true)
+    program="target/{{ target }}/release/{{ package }}"
+    case "{{ target }}" in *-windows-*) program="$program.exe" ;; esac
     [ "$("$program" --version | tr -d '\r')" = "{{ package }} $(just version)" ]
     [ "$(printf 'A,B\n1,å\n' | "$program" --list --raw -c B)" = å ]
 
