@@ -135,3 +135,68 @@ publish:
         wait_for_index
     fi
     same_commit
+
+# Writes the input files of `bench`, each of about `megabytes` MB, unless they exist.
+bench-data megabytes="40":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    folder="target/bench/{{ megabytes }}"
+    [ -e "$folder/done" ] && exit
+    mkdir -p "$folder/many"
+    # One line per kind of file: name, header, and the row that awk prints for number i.
+    generate() {
+        awk -v limit="$(({{ megabytes }} * 1000000))" -v header="$2" '
+            BEGIN {
+                split("Queen,ABBA,Kent,Björk,Miles Davis,The Beatles,Robyn,Sigur Rós", artist, ",")
+                print header
+                for (i = 1; size < limit; i++) {
+                    a = artist[i * 7919 % 8 + 1]; year = 1950 + i * 104729 % 75
+                    '"$3"'
+                    size += length(row) + 1; print row
+                }
+            }' > "$folder/$1"
+    }
+    generate narrow.csv Title,Artist,Year 'row = "Song " i "," a "," year' &
+    generate quoted.csv Title,Artist,Note 'row = "\"Song, " i "\",\"" a "\",\"said \"\"" year "\"\"\""' &
+    generate wide.csv "$(printf 'C%s,' {1..49})Year" 'row = i; for (c = 2; c < 50; c++) row = row "," i % c; row = row "," year' &
+    generate script.csv Название,Artist,Year 'row = "Песня " i " 夜に駆ける," a "," year' &
+    wait
+    iconv -f UTF-8 -t WINDOWS-1252 "$folder/narrow.csv" > "$folder/latin.csv"
+    split --lines=2000 --additional-suffix=.csv "$folder/narrow.csv" "$folder/many/part-"
+    for file in "$folder"/many/*.csv; do
+        [ "$(head -c 5 "$file")" = Title ] || sed -i '1i Title,Artist,Year' "$file"
+    done
+    touch "$folder/done"
+
+# Compares speed and memory with another build of the program, after comparing the
+# output. Needs hyperfine 2.
+bench other megabytes="40" runs="3": (bench-data megabytes)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release --locked --quiet
+    new="$PWD/target/release/{{ package }}"; old=$(realpath "{{ other }}")
+    cd "target/bench/{{ megabytes }}"
+    # Every command must print the same in both, or the times say nothing.
+    while read -r name arguments; do
+        [ "$(eval "$old $arguments" 2> /dev/null | sha256sum)" = "$(eval "$new $arguments" 2> /dev/null | sha256sum)" ] \
+            || { echo "$name: the output differs"; exit 1; }
+        hyperfine --shell=none --warmup 1 --runs "{{ runs }}" --export-json "$name.json" \
+            "$old $arguments" "$new $arguments" > /dev/null 2>&1
+        jq -r --arg name "$name" '
+            def median: sort | .[length / 2 | floor];
+            .results | map({
+                time: ([.measurements[].time_wall_clock.value] | median * 1000 | round),
+                memory: ([.measurements[].memory_peak_resident.value] | max / 1048576 | ceil)
+            }) | "\($name)\t\(.[0].time) ms\t\(.[1].time) ms\t\(.[0].time / .[1].time * 100 | round / 100)x\t\(.[0].memory) MiB\t\(.[1].memory) MiB"
+        ' "$name.json"
+    done <<'COMMANDS' | column -t -s $'\t' -N "command,other,this,speedup,other memory,this memory"
+    text-filter     -f narrow.csv --list --raw --filter Artist=Queen
+    number-filter   -f narrow.csv --list --raw --filter Year>=2015
+    two-filters     -f narrow.csv --list --raw --filter Artist=Queen --filter Year>=2015
+    all-rows        -f narrow.csv --list --raw -c Title,Artist,Year
+    numbered        -f narrow.csv --list --filter Artist=Kent
+    quoted          -f quoted.csv --list --raw --filter Artist=Queen
+    wide            -f wide.csv --list --raw --filter Year=1990 -c C1,C40
+    other-script    -f script.csv --list --raw --filter Artist=Björk
+    many-files      -d many --list --raw --filter Artist=Queen
+    COMMANDS

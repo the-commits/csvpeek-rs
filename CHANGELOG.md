@@ -40,6 +40,8 @@ Everything here is compared with the published version 0.1.1.
 - `NaN`, `inf` and `infinity` are text in filters, not numbers.
 - Tabs and line breaks in column names are escaped by `--headers` too.
 - An unknown column is an error also when the input has no records.
+- Help is written without bold and underlined text.
+- `--help` gives exit code 1 when it cannot be written, for example to a full disk.
 - The Linux program runs on every distribution. The Windows program is no longer packed
   with UPX, and every archive holds the licences of the software in it.
 - Warnings, and errors about columns, are written with `--raw` too.
